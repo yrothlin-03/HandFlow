@@ -15,13 +15,15 @@
 #   - TextEmbeddings: only the reading of the precomputed CLIP embeddings is kept
 #     (<annotations>/text_embeddings/ViT-B/32{.npy,_slice.npy,_index.json}). A text that is
 #     not precomputed (e.g. "" for classifier-free guidance) is encoded on the fly with our
-#     CLIP_wrapper instead of HandMDM's TextToEmb dispatcher.
+#     CLIP_wrapper instead of HandMDM's TextToEmb dispatcher. If the .npy file itself is
+#     missing (incomplete download), all texts are encoded on the fly, with a warning.
 #   - BOBSL3DT: paths come from arguments instead of the hard-coded "datasets/annotations/..."
 #     and Hydra; the cluster-specific EXP_DATASET_EW hack and the unused min/max_seconds
 #     arguments (never applied in the original) are removed. The rest of load_keyid
 #     (first text at test time, random text + condition dropout at train time) is unchanged.
 
 import json
+import warnings
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -90,6 +92,11 @@ class TextEmbeddings:
         self.clip = None
 
         folder = Path(annotations_dir) / "text_embeddings"
+        if not (folder / f"{modelname}.npy").exists():
+            # e.g. incomplete download: every text is then encoded on the fly with CLIP
+            warnings.warn(f"{folder / modelname}.npy not found: CLIP embeddings computed on the fly")
+            self.embeddings_index = {}
+            return
         self.embeddings_big = torch.from_numpy(
             np.load(folder / f"{modelname}.npy")
         ).to(dtype=torch.float, device=device)
