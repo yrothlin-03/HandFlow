@@ -1,5 +1,6 @@
 from importlib import import_module
 
+from .bobsl3dt_loader import BOBSL3DT, collate_text_motion
 from .handx_loader import HandX, collate_handx, get_handx_loaders
 from .mano import (
     MANO_BIMANUAL_DIM,
@@ -19,11 +20,13 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "BOBSL3DT",
     "HandX",
     "MANO_BIMANUAL_DIM",
     "MANO_HAND_DIM",
     "Mano3DPlot",
     "collate_handx",
+    "collate_text_motion",
     "get_handx_loaders",
     "axis_angle_to_matrix",
     "handx_to_mano_6d",
