@@ -1,0 +1,34 @@
+#!/bin/bash
+# Reproduce HandMDM Table 2 (last row, test_unseen): R@k and FID with THMR.
+# Submit from ~/HandFlow:  mkdir -p logs/handmdm_eval && sbatch jobs/handmdm_eval.sbatch
+#SBATCH -p 3090
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH --gres=gpu:1
+#SBATCH --time=02:00:00
+#SBATCH --job-name=handmdm_eval_table2
+#SBATCH --output=/home/infres/tpalagi-24/HandFlow/logs/handmdm_eval/%x_%j.out
+#SBATCH --error=/home/infres/tpalagi-24/HandFlow/logs/handmdm_eval/%x_%j.err
+
+set -euo pipefail
+
+export OMP_NUM_THREADS=8
+export PYTHONUNBUFFERED=1
+# DistilBERT and CLIP are read from the local cache (downloaded beforehand on gpu-gw)
+export HF_HUB_OFFLINE=1
+
+module load python/3.10.12
+source ~/.venvs/handflow/bin/activate
+
+cd /home/infres/tpalagi-24/HandFlow
+
+# Traceability: what ran, where, with which code
+echo "date: $(date)"
+echo "node: $(hostname)"
+echo "commit: $(git rev-parse --short HEAD) $(git status --porcelain | wc -l) uncommitted change(s)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+python -c "import torch; print('torch', torch.__version__, '| cuda available:', torch.cuda.is_available())"
+
+python handmdm_eval.py "$@"
