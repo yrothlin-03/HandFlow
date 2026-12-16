@@ -4,7 +4,7 @@
 #SBATCH -p 3090
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -c 8
+#SBATCH -c 4
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:1
 #SBATCH --time=02:00:00
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-export OMP_NUM_THREADS=8
+export OMP_NUM_THREADS=4
 export PYTHONUNBUFFERED=1
 # DistilBERT and CLIP are read from the local cache (downloaded beforehand on gpu-gw)
 export HF_HUB_OFFLINE=1
