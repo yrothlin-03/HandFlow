@@ -2,15 +2,15 @@
 # BOBSL3DT -> HandX 198D, all segments, in 32 shards running in parallel (job array).
 # Submit from ~/HandFlow:
 #   mkdir -p logs/convert_bobsl3dt && sbatch jobs/convert_bobsl3dt.sbatch
-# When every task is COMPLETED (sacct), merge once:
-#   srun -p CPU -c 2 --mem=16G --time=04:00:00 python -u -m data.convert_bobsl3dt merge --num-shards 32
+# Then the merge, which waits for the whole array:
+#   sbatch --dependency=afterok:<ARRAY_JOB_ID> jobs/merge_bobsl3dt.sbatch
 # --array and --time must match the speed test (python -m data.convert_bobsl3dt convert --limit 500).
 #SBATCH -p CPU
 #SBATCH -N 1
 #SBATCH -n 1
 #SBATCH -c 4
 #SBATCH --mem=16G
-#SBATCH --time=08:00:00
+#SBATCH --time=02:00:00
 #SBATCH --array=0-31
 #SBATCH --job-name=convert_bobsl3dt
 #SBATCH --output=/home/infres/tpalagi-24/HandFlow/logs/convert_bobsl3dt/%x_%A_%a.out
