@@ -1,0 +1,317 @@
+# Source: TMR training, https://github.com/Mathux/TMR/blob/master/train.py with its configs
+#   configs/train.yaml (batch 32), configs/trainer.yaml, configs/model/tmr.yaml + temos.yaml
+#   (architecture, loss weights, lr 1e-4, temperature 0.1, thresholds 0.80 / 0.95),
+#   configs/data/_base.yaml (distilbert-base-uncased tokens, all-mpnet-base-v2 sentences);
+#   training / validation steps: https://github.com/leorebensabath/HandMDM/blob/main/TMR/src/model/tmr.py
+#   ground-truth evaluation: as handmdm_eval.py (gt_m2t, gt_FID_halves), itself from HandMDM's eval.py.
+#
+# Adaptations:
+#   - Plain PyTorch loop instead of Lightning + Hydra (the project uses neither). Same steps:
+#     AdamW (lr 1e-4, other PyTorch defaults, as TEMOS.configure_optimizers), zero_grad /
+#     backward / step on TMR.compute_loss, validation once per epoch, "last" checkpoint each epoch.
+#   - Text features computed on the GPU at each batch with the same frozen models (DistilBERT
+#     token embeddings, MPNet sentence embeddings) instead of precomputed files: same values,
+#     and no tens of GB of token embeddings to store for the long HandX texts.
+#   - Validation retrieval metrics (TMR: all_contrastive_metrics on the whole val set) on a fixed
+#     random subset of val (--val-size): BOBSL3DT val has 131k keyids, too many for one
+#     similarity matrix.
+#   - 198D motions (HandX format). Datasets: BOBSL3DT for now (HandX comes next).
+#   - Run directory in THMR's layout (config.json with "model" and "data", logs/checkpoints/
+#     last.ckpt with motion_encoder.* / text_encoder.* keys): models.thmr.load_thmr reads it.
+#     The motion mean / std used for normalization are saved in motion_stats.npz.
+#   - --eval-test: R@k of the real test motions to their texts and FID between two halves of
+#     them, computed like gt_m2t / gt_FID_halves in handmdm_eval.py, to compare with THMR.
+#
+#   python tmr_train.py --run-dir checkpoints/tmr198d/bobsl --epochs 10
+#   python tmr_train.py --run-dir checkpoints/tmr198d/bobsl --resume          (continue)
+#   python tmr_train.py --run-dir checkpoints/tmr198d/bobsl --eval-test-only  (test splits only)
+
+import argparse
+import csv
+import json
+import os
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from data.retrieval_dataset import Bobsl198D, collate_text_motion, read_keyids
+from data.bobsl3dt_loader import DEFAULT_ROOT
+from data.convert_bobsl3dt import DEFAULT_OUT
+from models.thmr import (
+    TextToEmb,
+    all_contrastive_metrics,
+    all_contrastive_metrics_motion_to_text,
+    build_tmr,
+    calculate_activation_statistics,
+    calculate_fid,
+    get_sim_matrix,
+    length_to_mask,
+)
+
+NFEATS = 198
+RANKS = ["R01", "R02", "R03", "R05", "R10"]
+
+
+def model_config(nfeats=NFEATS, text_nfeats=768):
+    # configs/model/temos.yaml + tmr.yaml of TMR (= THMR's config.json, with nfeats 198)
+    layers = {"latent_dim": 256, "ff_size": 1024, "num_layers": 6, "num_heads": 4, "dropout": 0.1, "activation": "gelu"}
+    return {
+        "_target_": "src.model.TMR",
+        "motion_encoder": {"_target_": "src.model.ACTORStyleEncoder", "nfeats": nfeats, "vae": True, **layers},
+        "text_encoder": {"_target_": "src.model.ACTORStyleEncoder", "nfeats": text_nfeats, "vae": True, **layers},
+        "motion_decoder": {"_target_": "src.model.ACTORStyleDecoder", "nfeats": nfeats, **layers},
+        "vae": True,
+        "lmd": {"recons": 1.0, "latent": 1.0e-5, "kl": 1.0e-5, "contrastive": 0.1},
+        "lr": 1e-4,
+        "temperature": 0.1,
+        "threshold_selfsim": 0.80,
+        "threshold_selfsim_metrics": 0.95,
+    }
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-dir", type=Path, default=Path("checkpoints/tmr198d/bobsl"))
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_OUT, help="BOBSL3DT 198D (convert_bobsl3dt.py)")
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="BOBSL3DT annotations")
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--min-seconds", type=float, default=0.0)
+    parser.add_argument("--max-seconds", type=float, default=3.0)
+    parser.add_argument("--val-size", type=int, default=4096)
+    parser.add_argument("--num-workers", type=int, default=3)
+    parser.add_argument("--max-steps", type=int, default=0, help="steps per epoch (0 = whole epoch), for tests")
+    parser.add_argument("--log-every", type=int, default=500)
+    parser.add_argument("--save-every", type=int, default=5, help="also keep epoch=XX.ckpt every N epochs")
+    parser.add_argument("--token-model", default="distilbert-base-uncased")
+    parser.add_argument("--sent-model", default="sentence-transformers/all-mpnet-base-v2")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--resume", action="store_true", help="continue from <run-dir>/logs/checkpoints/last.ckpt")
+    parser.add_argument("--eval-test", action="store_true", help="evaluate on test_seen / test_unseen at the end")
+    parser.add_argument("--eval-test-only", action="store_true")
+    return parser.parse_args()
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+class TextFeatures:
+    """DistilBERT token embeddings (THMR text encoder input) + MPNet sentence embeddings
+    (filtering of wrong negatives), computed on the fly for a list of texts."""
+
+    def __init__(self, token_model, sent_model, device):
+        self.tokens = TextToEmb(token_model, device=device)
+        self.sentences = TextToEmb(sent_model, mean_pooling=True, device=device)
+        self.device = device
+
+    def __call__(self, texts):
+        out = self.tokens(texts)
+        length = out["length"].tolist()
+        text_x_dict = {"x": out["x"], "length": length, "mask": length_to_mask(length, device=self.device)}
+        return text_x_dict, self.sentences(texts)
+
+
+def to_device(batch, text_features, device):
+    motion = batch["motion_x_dict"]
+    text_x_dict, sent_emb = text_features(batch["text"])
+    return {
+        "motion_x_dict": {"x": motion["x"].to(device, non_blocking=True), "length": motion["length"],
+                          "mask": motion["mask"].to(device, non_blocking=True)},
+        "text_x_dict": text_x_dict,
+        "sent_emb": sent_emb,
+    }
+
+
+def make_datasets(args):
+    train = Bobsl198D("train", root=args.root, data_dir=args.data_dir, min_seconds=args.min_seconds, max_seconds=args.max_seconds)
+    val_keyids = read_keyids(args.data_dir, "val")
+    rng = np.random.default_rng(args.seed)
+    val_keyids = sorted(rng.choice(val_keyids, size=min(args.val_size, len(val_keyids)), replace=False).tolist())
+    val = Bobsl198D("val", root=args.root, data_dir=args.data_dir, min_seconds=args.min_seconds, max_seconds=args.max_seconds,
+                    keyids=val_keyids, stats={"mean": train.mean, "std": train.std})
+    return train, val
+
+
+def train_epoch(model, loader, optimizer, text_features, args, epoch, global_step):
+    model.train()
+    sums, count, t0 = {}, 0, time.time()
+    n_steps = min(len(loader), args.max_steps) if args.max_steps else len(loader)
+    for step, batch in enumerate(loader):
+        if step >= n_steps:
+            break
+        batch = to_device(batch, text_features, args.device)
+        losses = model.compute_loss(batch)
+        optimizer.zero_grad(set_to_none=True)
+        losses["loss"].backward()
+        optimizer.step()
+        global_step += 1
+
+        for k, v in losses.items():
+            sums[k] = sums.get(k, 0.0) + v.item()
+        count += 1
+        if (step + 1) % args.log_every == 0 or step + 1 == n_steps:
+            speed = (step + 1) / (time.time() - t0)
+            print(f"epoch {epoch} step {step + 1}/{n_steps} | "
+                  + " ".join(f"{k} {sums[k] / count:.4f}" for k in sorted(sums))
+                  + f" | {speed:.1f} it/s, epoch ETA {(n_steps - step - 1) / speed / 60:.0f} min", flush=True)
+    return {f"train_{k}": v / count for k, v in sums.items()}, global_step
+
+
+@torch.no_grad()
+def validate(model, loader, text_features, args):
+    # TMR.validation_step + on_validation_epoch_end
+    model.eval()
+    sums, count, t_latents, m_latents, sent_embs = {}, 0, [], [], []
+    for batch in loader:
+        batch = to_device(batch, text_features, args.device)
+        losses, t_lat, m_lat = model.compute_loss(batch, return_all=True)
+        for k, v in losses.items():
+            sums[k] = sums.get(k, 0.0) + v.item()
+        count += 1
+        t_latents.append(t_lat)
+        m_latents.append(m_lat)
+        sent_embs.append(batch["sent_emb"])
+    sim_matrix = get_sim_matrix(torch.cat(t_latents), torch.cat(m_latents)).cpu().numpy()
+    metrics = all_contrastive_metrics(sim_matrix, emb=torch.cat(sent_embs).cpu().numpy(),
+                                      threshold=model.threshold_selfsim_metrics)
+    out = {f"val_{k}": v / count for k, v in sums.items()}
+    out.update({f"val_{k}": v for k, v in metrics.items() if not k.endswith("/len")})
+    return out
+
+
+@torch.inference_mode()
+def evaluate_gt(model, dataset, text_features, batch_size, device):
+    """Real test motions -> their texts (gt_m2t) and FID between two halves (gt_FID_halves),
+    as in handmdm_eval.py: first text of each keyid, mean latents, unique texts as candidates."""
+    model.eval()
+    samples = [dataset[i] for i in range(len(dataset))]
+    texts = [s["text"] for s in samples]
+    motion_latents = []
+    for begin in range(0, len(samples), batch_size):
+        batch = collate_text_motion(samples[begin:begin + batch_size])
+        motion = batch["motion_x_dict"]
+        x_dict = {"x": motion["x"].to(device), "length": motion["length"], "mask": motion["mask"].to(device)}
+        motion_latents.append(model.encode(x_dict, modality="motion", sample_mean=True))
+    unique_texts = np.unique(texts)
+    text_latents = []
+    for begin in range(0, len(unique_texts), batch_size):
+        text_x_dict, _ = text_features([str(t) for t in unique_texts[begin:begin + batch_size]])
+        text_latents.append(model.encode(text_x_dict, modality="text", sample_mean=True))
+    gt, txt = torch.cat(motion_latents), torch.cat(text_latents)
+
+    metrics = all_contrastive_metrics_motion_to_text(get_sim_matrix(gt, txt).cpu().numpy(), texts, unique_texts)
+    indices = list(range(len(gt)))
+    random.Random(0).shuffle(indices)
+    half = len(indices) // 2
+    metrics["FID_halves"] = float(round(calculate_fid(
+        calculate_activation_statistics(gt[indices[:half]], normalize=True),
+        calculate_activation_statistics(gt[indices[half:]], normalize=True)), 3))
+    metrics["unique_texts/len"] = len(unique_texts)
+    return metrics
+
+
+def save_checkpoint(path, model, optimizer, epoch, global_step):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save({"state_dict": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "epoch": epoch, "global_step": global_step}, tmp)
+    os.replace(tmp, path)  # never a half-written last.ckpt if the job is killed
+
+
+def append_csv(path, row):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.exists()
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row))
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def run_test(model, args, stats, text_features):
+    results = {}
+    for split in ["test_seen", "test_unseen"]:
+        dataset = Bobsl198D(split, root=args.root, data_dir=args.data_dir, stats=stats)
+        metrics = evaluate_gt(model, dataset, text_features, args.batch_size, args.device)
+        results[split] = metrics
+        print(f"{split} ({len(dataset)} motions, {metrics['unique_texts/len']} texts): real motions -> texts "
+              + " ".join(f"{r} {metrics[f'm2t/{r}']}" for r in RANKS)
+              + f" | FID between halves {metrics['FID_halves']}", flush=True)
+    (args.run_dir / "test_gt_metrics.json").write_text(json.dumps(results, indent=2))
+
+
+def main():
+    args = parse_args()
+    seed_everything(args.seed)
+    ckpt_dir = args.run_dir / "logs" / "checkpoints"
+    last = ckpt_dir / "last.ckpt"
+    text_features = TextFeatures(args.token_model, args.sent_model, args.device)
+
+    model_cfg = model_config(text_nfeats=text_features.tokens.text_encoded_dim)
+    model = build_tmr(model_cfg).to(args.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    print(f"TMR 198D: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters, device {args.device}")
+
+    if args.eval_test_only:
+        state = torch.load(last, map_location=args.device, weights_only=False)
+        model.load_state_dict(state["state_dict"])
+        stats = dict(np.load(args.run_dir / "motion_stats.npz"))
+        run_test(model, args, stats, text_features)
+        return
+
+    train, val = make_datasets(args)
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(args.run_dir / "motion_stats.npz", mean=train.mean.numpy(), std=train.std.numpy())
+    config = {
+        "model": model_cfg,
+        "data": {
+            "datasets": [train.name], "nfeats": NFEATS, "fps": 30, "data_dir": str(args.data_dir),
+            "min_seconds": args.min_seconds, "max_seconds": args.max_seconds, "motion_stats": "motion_stats.npz",
+            "text_to_token_emb": {"modelname": args.token_model},
+            "text_to_sent_emb": {"modelname": args.sent_model},
+        },
+        "train": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+    }
+    (args.run_dir / "config.json").write_text(json.dumps(config, indent=2))
+
+    start_epoch, global_step = 0, 0
+    if args.resume and last.exists():
+        state = torch.load(last, map_location=args.device, weights_only=False)
+        model.load_state_dict(state["state_dict"])
+        optimizer.load_state_dict(state["optimizer"])
+        start_epoch, global_step = state["epoch"] + 1, state["global_step"]
+        print(f"Resumed from {last} (epoch {state['epoch']})", flush=True)
+
+    loader_args = {"batch_size": args.batch_size, "num_workers": args.num_workers, "collate_fn": collate_text_motion,
+                   "pin_memory": args.device == "cuda", "persistent_workers": args.num_workers > 0}
+    train_loader = DataLoader(train, shuffle=True, **loader_args)
+    val_loader = DataLoader(val, shuffle=False, **loader_args)
+
+    for epoch in range(start_epoch, args.epochs):
+        t0 = time.time()
+        row, global_step = train_epoch(model, train_loader, optimizer, text_features, args, epoch, global_step)
+        row.update(validate(model, val_loader, text_features, args))
+        row = {"epoch": epoch, "step": global_step, "minutes": round((time.time() - t0) / 60, 1), **row}
+        append_csv(args.run_dir / "logs" / "metrics.csv", row)
+        save_checkpoint(last, model, optimizer, epoch, global_step)
+        if (epoch + 1) % args.save_every == 0:
+            save_checkpoint(ckpt_dir / f"epoch={epoch:02d}.ckpt", model, optimizer, epoch, global_step)
+        print(f"== epoch {epoch} ({row['minutes']} min) | val loss {row['val_loss']:.4f} | val t2m "
+              + " ".join(f"{r} {row[f'val_t2m/{r}']}" for r in RANKS) + " | val m2t "
+              + " ".join(f"{r} {row[f'val_m2t/{r}']}" for r in RANKS), flush=True)
+
+    if args.eval_test:
+        run_test(model, args, {"mean": train.mean, "std": train.std}, text_features)
+
+
+if __name__ == "__main__":
+    main()

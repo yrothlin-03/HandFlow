@@ -3,7 +3,8 @@
 #
 # Adaptations:
 #   - Only the functions used by HandMDM's eval.py are kept: retrieval metrics motion->GT motions
-#     (m2m) and motion->text (m2t), rank computation with tie averaging, FID.
+#     (m2m) and motion->text (m2t), rank computation with tie averaging, FID; plus
+#     all_contrastive_metrics (text<->motion, TMR's validation metric during training).
 #     The action-retrieval variants and print_latex_metrics are not ported.
 #   - contrastive_metrics: the debug code that pickled the ranks to a hard-coded path of the
 #     authors' cluster when the rank count was wrong is replaced by a plain assertion.
@@ -57,6 +58,27 @@ def all_contrastive_metrics_motion_to_text(sims, texts, unique_texts, rounding=2
         return all_m, m2t_cols, m2t_gt_cols
     return all_m
 
+
+def all_contrastive_metrics(sims, emb=None, threshold=None, rounding=2, return_cols=False):
+    # sims[i, j]: similarity between text i and motion j (TMR validation, verbatim).
+    # Texts whose sentence embeddings are closer than `threshold` count as the same text.
+    text_selfsim = None
+    if emb is not None:
+        text_selfsim = emb @ emb.T
+
+    t2m_m, t2m_cols = contrastive_metrics(sims, text_selfsim, threshold, return_cols=True, rounding=rounding)
+    m2t_m, m2t_cols = contrastive_metrics(sims.T, text_selfsim, threshold, return_cols=True, rounding=rounding)
+
+    all_m = {}
+    for key in t2m_m:
+        all_m[f"t2m/{key}"] = t2m_m[key]
+        all_m[f"m2t/{key}"] = m2t_m[key]
+
+    all_m["t2m/len"] = float(len(sims))
+    all_m["m2t/len"] = float(len(sims[0]))
+    if return_cols:
+        return all_m, t2m_cols, m2t_cols
+    return all_m
 
 def contrastive_metrics(
     sims,

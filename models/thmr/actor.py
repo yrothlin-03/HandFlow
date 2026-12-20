@@ -1,8 +1,7 @@
 # Source: https://github.com/leorebensabath/HandMDM/blob/main/TMR/src/model/actor.py
 # (THMR = TMR adapted to hands; TMR: https://github.com/Mathux/TMR)
-# Adaptation: none, verbatim copy of PositionalEncoding and ACTORStyleEncoder.
-# ACTORStyleDecoder is not ported yet: only the encoders are needed to evaluate.
-# It will come with the training of our common 198D retrieval model.
+# Adaptation: none, verbatim copy of PositionalEncoding, ACTORStyleEncoder and
+# ACTORStyleDecoder (the decoder is only used to train our 198D retrieval model).
 
 from typing import Dict
 
@@ -96,3 +95,64 @@ class ACTORStyleEncoder(nn.Module):
         xseq = self.sequence_pos_encoding(xseq)
         final = self.seqTransEncoder(xseq, src_key_padding_mask=~aug_mask)
         return final[:, : self.nbtokens]
+
+
+class ACTORStyleDecoder(nn.Module):
+    # Similar to ACTOR Decoder
+
+    def __init__(
+        self,
+        nfeats: int,
+        latent_dim: int = 256,
+        ff_size: int = 1024,
+        num_layers: int = 4,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+        activation: str = "gelu",
+    ) -> None:
+        super().__init__()
+        output_feats = nfeats
+        self.nfeats = nfeats
+
+        self.sequence_pos_encoding = PositionalEncoding(
+            latent_dim, dropout, batch_first=True
+        )
+
+        seq_trans_decoder_layer = nn.TransformerDecoderLayer(
+            d_model=latent_dim,
+            nhead=num_heads,
+            dim_feedforward=ff_size,
+            dropout=dropout,
+            activation=activation,
+            batch_first=True,
+        )
+
+        self.seqTransDecoder = nn.TransformerDecoder(
+            seq_trans_decoder_layer, num_layers=num_layers
+        )
+
+        self.final_layer = nn.Linear(latent_dim, output_feats)
+
+    def forward(self, z_dict: Dict) -> Tensor:
+        z = z_dict["z"]
+        mask = z_dict["mask"]
+
+        latent_dim = z.shape[1]
+        bs, nframes = mask.shape
+
+        z = z[:, None]  # sequence of 1 element for the memory
+
+        # Construct time queries
+        time_queries = torch.zeros(bs, nframes, latent_dim, device=z.device)
+        time_queries = self.sequence_pos_encoding(time_queries)
+
+        # Pass through the transformer decoder
+        # with the latent vector for memory
+        output = self.seqTransDecoder(
+            tgt=time_queries, memory=z, tgt_key_padding_mask=~mask
+        )
+
+        output = self.final_layer(output)
+        # zero for padded area
+        output[~mask] = 0
+        return output
