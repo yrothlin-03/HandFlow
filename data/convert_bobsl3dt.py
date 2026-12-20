@@ -176,20 +176,23 @@ def check(args):
         print(f"train std: min {stats['std'].min():.4f}, max {stats['std'].max():.4f} | "
               f"translation std (m): {stats['std'][[0, 1, 2, 99, 100, 101]].round(3)}")
 
-        for split, name in [("train", TRAIN_ANNOTATIONS), ("val", TRAIN_ANNOTATIONS),
-                            ("test_seen", TEST_ANNOTATIONS), ("test_unseen", TEST_ANNOTATIONS)]:
+        # annotations.json takes several GB once in Python: one file in memory at a time
+        for name, splits in [(TRAIN_ANNOTATIONS, ["train", "val"]),
+                             (TEST_ANNOTATIONS, ["test_seen", "test_unseen"])]:
             annotations = load_annotations(name, args.root)
-            keyids = (args.out / "splits" / f"{split}.txt").read_text().split()
-            n, missing, first_missing = 0, [], 0
-            for k in keyids:
-                for i, a in enumerate(annotations[k]["annotations"]):
-                    key = segment_key(annotations[k]["path"], a["start"], a["end"])
-                    n += 1
-                    if txn.get(key.encode()) is None:
-                        missing.append(key)
-                        first_missing += i == 0  # annotation 0 is the one used at test time
-            print(f"{split}: {len(keyids)} keyids, {n} annotations, {len(missing)} missing "
-                  f"({first_missing} of them annotation 0, the one used in eval) {sorted(set(missing))[:4]}")
+            for split in splits:
+                keyids = (args.out / "splits" / f"{split}.txt").read_text().split()
+                n, missing, first_missing = 0, [], 0
+                for k in keyids:
+                    for i, a in enumerate(annotations[k]["annotations"]):
+                        key = segment_key(annotations[k]["path"], a["start"], a["end"])
+                        n += 1
+                        if txn.get(key.encode()) is None:
+                            missing.append(key)
+                            first_missing += i == 0  # annotation 0 is the one used at test time
+                print(f"{split}: {len(keyids)} keyids, {n} annotations, {len(missing)} missing "
+                      f"({first_missing} of them annotation 0, the one used in eval) {sorted(set(missing))[:4]}")
+            del annotations
 
         lengths, bad = [], []
         for key, value in txn.cursor():
