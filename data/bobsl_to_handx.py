@@ -133,35 +133,52 @@ class BobslToHandX:
         rotations[:, 40:55] = mats[:, 28:43]
         return rotations
 
-    def __call__(self, motion, resample=True):
+    def __call__(self, motion, resample=True, check=True):
         """motion [T, 274] (25 fps) -> dict with x [T', 198] (30 fps) and checks."""
-        rotations = self.decode_274(motion)
+        return self.convert_batch([motion], resample=resample, check=check)[0]
+
+    def convert_batch(self, motions, resample=True, check=False):
+        """Several clips at once: frames are independent for the forward kinematics, so
+        all the frames go through SMPL-X in one pass (much faster than clip by clip)."""
+        lengths = [len(m) for m in motions]
+        rotations = self.decode_274(np.concatenate([np.asarray(m) for m in motions]))
         joints = self._smplx_joints(rotations)
         glob = self._global_rotations(rotations)
 
-        # canonical frame: body axes, origin between the wrists at frame 0
+        # Per-frame quantities, in the canonical axes C (origin set per clip below)
         C = SMPLX_TO_HANDX
-        origin = (joints[0, WRIST["left"]] + joints[0, WRIST["right"]]) / 2
-        hands, check = {}, {}
+        frames = {}
         for side in ("left", "right"):
             D = self.offset[side]
             global_orient = C @ glob[:, WRIST[side]] @ D
             # finger rotations expressed in the MANO joint frames, then relative to the mean hand
             fingers = D.T @ rotations[:, FINGERS[side]] @ D
             hand_pose = as_rotvec(fingers) - self.hand_mean[side]
-            wrist = (joints[:, WRIST[side]] - origin) @ C.T
-            transl = wrist - self.mano_root[side]
-            hands[side] = (global_orient, as_matrix(hand_pose), transl)
+            frames[side] = (global_orient, hand_pose, joints[:, WRIST[side]])
 
-            # check: MANO on our parameters vs SMPL-X hand joints, same frame (meters)
-            mano = self._mano_joints(side, as_rotvec(global_orient), hand_pose, transl)
-            target = (joints[:, [WRIST[side]] + FINGERS[side]] - origin) @ C.T
-            check[f"{side}_joint_error_mm"] = 1000 * np.linalg.norm(mano - target, axis=-1).mean()
+        outputs, start = [], 0
+        for T in lengths:
+            clip = slice(start, start + T)
+            start += T
+            # canonical frame: body axes, origin between the wrists at the clip's frame 0
+            origin = (joints[clip][0, WRIST["left"]] + joints[clip][0, WRIST["right"]]) / 2
+            hands, checks = {}, {}
+            for side in ("left", "right"):
+                global_orient, hand_pose, wrist = (a[clip] for a in frames[side])
+                transl = (wrist - origin) @ C.T - self.mano_root[side]
+                hands[side] = (global_orient, as_matrix(hand_pose), transl)
 
-        if resample:
-            hands = {side: resample_hand(*hands[side]) for side in hands}
-        x = np.concatenate([features_99(*hands[side]) for side in ("left", "right")], axis=-1)
-        return {"x": x.astype(np.float32), "length": len(x), **check}
+                if check:
+                    # MANO on our parameters vs SMPL-X hand joints, same frame (meters)
+                    mano = self._mano_joints(side, as_rotvec(global_orient), hand_pose, transl)
+                    target = (joints[clip][:, [WRIST[side]] + FINGERS[side]] - origin) @ C.T
+                    checks[f"{side}_joint_error_mm"] = 1000 * np.linalg.norm(mano - target, axis=-1).mean()
+
+            if resample:
+                hands = {side: resample_hand(*hands[side]) for side in hands}
+            x = np.concatenate([features_99(*hands[side]) for side in ("left", "right")], axis=-1)
+            outputs.append({"x": x.astype(np.float32), "length": len(x), **checks})
+        return outputs
 
 
 def resample_hand(global_orient, hand_pose, transl, src_fps=SRC_FPS, dst_fps=DST_FPS):
