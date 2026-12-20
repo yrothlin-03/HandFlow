@@ -5,6 +5,7 @@
 #   python -m data.convert_bobsl3dt convert --shard 0 --num-shards 32   (one per array task)
 #   python -m data.convert_bobsl3dt merge --num-shards 32               (once, at the end)
 #   python -m data.convert_bobsl3dt convert --limit 500                 (speed test)
+#   python -m data.convert_bobsl3dt check                               (reads the result back)
 #
 # A "segment" is one (episode, start, end) extract; the key is the same string, so that a
 # loader finds the motion of any annotation from its path/start/end. Segments shared by
@@ -159,9 +160,58 @@ def merge(args):
     print(f"merged: {total} segments, {frames} frames, {failed} failed | train stats on {count} frames")
 
 
+def check(args):
+    """Reads the merged LMDB back: every split annotation finds its segment, no NaN/inf,
+    lengths consistent. To run once before deleting shards/."""
+    failed = {}
+    for p in sorted(args.out.glob("failed_shard_*.txt")):
+        for line in p.read_text().splitlines():
+            key, info = line.split("\t")
+            failed[key] = info
+    env = lmdb.open(str(args.out / "lmdb"), readonly=True, lock=False)
+    with env.begin() as txn:
+        meta = pickle.loads(txn.get(b"__metadata__"))
+        stats = pickle.loads(txn.get(b"__statistics__"))
+        print(f"entries: {txn.stat()['entries'] - 2} (metadata: {meta['segments']} segments, {meta['frames']} frames)")
+        print(f"train std: min {stats['std'].min():.4f}, max {stats['std'].max():.4f} | "
+              f"translation std (m): {stats['std'][[0, 1, 2, 99, 100, 101]].round(3)}")
+
+        for split, name in [("train", TRAIN_ANNOTATIONS), ("val", TRAIN_ANNOTATIONS),
+                            ("test_seen", TEST_ANNOTATIONS), ("test_unseen", TEST_ANNOTATIONS)]:
+            annotations = load_annotations(name, args.root)
+            keyids = (args.out / "splits" / f"{split}.txt").read_text().split()
+            n, missing, first_missing = 0, [], 0
+            for k in keyids:
+                for i, a in enumerate(annotations[k]["annotations"]):
+                    key = segment_key(annotations[k]["path"], a["start"], a["end"])
+                    n += 1
+                    if txn.get(key.encode()) is None:
+                        missing.append(key)
+                        first_missing += i == 0  # annotation 0 is the one used at test time
+            print(f"{split}: {len(keyids)} keyids, {n} annotations, {len(missing)} missing "
+                  f"({first_missing} of them annotation 0, the one used in eval) {sorted(set(missing))[:4]}")
+
+        lengths, bad = [], []
+        for key, value in txn.cursor():
+            if key.startswith(b"__"):
+                continue
+            record = pickle.loads(value)
+            x = record["x"]
+            lengths.append(record["length"])
+            if x.shape != (record["length"], 198) or not np.isfinite(x).all():
+                bad.append(key.decode())
+    env.close()
+    lengths = np.array(lengths)
+    print(f"bad records (shape or NaN/inf): {len(bad)} {bad[:4]}")
+    print(f"length (frames at 30 fps): min {lengths.min()}, median {np.median(lengths):.0f}, "
+          f"p95 {np.percentile(lengths, 95):.0f}, max {lengths.max()} | "
+          f"<= 60 frames (2 s, HandX length): {100 * (lengths <= 60).mean():.1f}%")
+    print(f"failed segments: {failed}")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("step", choices=["convert", "merge"])
+    parser.add_argument("step", choices=["convert", "merge", "check"])
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=64, help="segments per SMPL-X pass")
@@ -169,7 +219,7 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
-    convert(args) if args.step == "convert" else merge(args)
+    {"convert": convert, "merge": merge, "check": check}[args.step](args)
 
 
 if __name__ == "__main__":
