@@ -1,8 +1,9 @@
 #!/bin/bash
-# Train our 198D retrieval model (TMR architecture, = THMR in the HandX format) on BOBSL3DT.
-# Submit from ~/HandFlow (arguments go to tmr_train.py):
+# Train our 198D retrieval model (TMR architecture, = THMR in the HandX format).
+# Submit from ~/HandFlow (arguments go to tmr_train.py); default: BOBSL3DT + HandX (common judge):
 #   sbatch jobs/tmr_train.sbatch --run-dir checkpoints/tmr198d/speedtest --epochs 1 --max-steps 2000 --eval-test
-#   sbatch jobs/tmr_train.sbatch --run-dir checkpoints/tmr198d/bobsl --epochs 10 --eval-test
+#   sbatch jobs/tmr_train.sbatch --run-dir checkpoints/tmr198d/common --epochs 10 --eval-test
+#   sbatch jobs/tmr_train.sbatch --datasets bobsl3dt --run-dir checkpoints/tmr198d/bobsl --epochs 10 --eval-test
 # Killed by the time limit? Resubmit the same line with --resume: it restarts after the last epoch.
 #SBATCH -p 3090
 #SBATCH -N 1

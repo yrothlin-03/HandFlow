@@ -1,21 +1,29 @@
-# Written for HandFlow: text-motion dataset in the 198D (HandX) format, to train our retrieval
-# model (tmr_train.py). It follows TMR's TextMotionDataset:
+# Written for HandFlow: text-motion datasets in the 198D (HandX) format, to train our retrieval
+# model (tmr_train.py) on BOBSL3DT and HandX. They follow TMR's TextMotionDataset:
 #   https://github.com/Mathux/TMR/blob/master/src/data/text_motion.py
 #
 # Kept from TMR (same behaviour):
-#   - one sample per keyid; a random annotation (text + extract) at train time, the first one
-#     otherwise;
-#   - annotations shorter than min_seconds or longer than max_seconds are dropped, except on
-#     test splits ("otherwise it is not fair for everyone"), and keyids left without any;
+#   - one sample per keyid; a random annotation (text, or HandX paraphrase) at train time, the
+#     first one otherwise;
+#   - BOBSL3DT annotations shorter than min_seconds or longer than max_seconds are dropped,
+#     except on test splits ("otherwise it is not fair for everyone"), and keyids left without
+#     any (HandX clips all last 2 s);
 #   - motions normalized with the mean / std of the train frames: (x - mean) / (std + 1e-12).
 # Written here (different from TMR):
-#   - motions are read from our 198D LMDB (data/convert_bobsl3dt.py), key = segment_key(...);
-#   - the annotations are kept as compact numpy arrays, not as the json dict: annotations.json
-#     takes several GB in Python, and every DataLoader worker would end up copying it;
-#   - annotations whose extract is missing from the LMDB (the 2 failed segments) are dropped;
+#   - motions are read from our 198D LMDBs: BOBSL3DT from data/convert_bobsl3dt.py (key =
+#     segment_key(...)), HandX from data/handx_preprocessor.py (key = "train/00000012"; text =
+#     "Left hand: ... Right hand: ... Interaction: ...", whole, DistilBERT reads 512 tokens);
+#   - BOBSL3DT annotations are kept as compact numpy arrays, not as the json dict:
+#     annotations.json takes several GB in Python, and every DataLoader worker would copy it;
+#   - BOBSL3DT annotations whose extract is missing from the LMDB (2 failed segments) are dropped;
+#   - HandX has no val split: a fixed random set of val_size train clips is held out as val;
+#   - common normalization: mean / std over the train frames of all datasets (combine_stats);
+#   - SingleSourceBatchSampler: each batch comes from one dataset, so that the contrastive
+#     negatives of a sample come from its own domain (R@k is measured inside one test set);
 #   - texts are returned as strings: tmr_train.py computes their DistilBERT / MPNet embeddings
 #     on the GPU instead of reading precomputed files.
 
+import math
 import os
 import pickle
 from pathlib import Path
@@ -23,30 +31,70 @@ from pathlib import Path
 import lmdb
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from data.bobsl3dt_loader import DEFAULT_ROOT
 from data.convert_bobsl3dt import DEFAULT_OUT, TEST_ANNOTATIONS, TRAIN_ANNOTATIONS, load_annotations
+from data.handx_loader import load_config, resolve_path
 from models.thmr import collate_x_dict
 
 EPS = 1e-12  # TMR's Normalizer
-_ENVS = {}  # LMDB refuses to open the same environment twice in a process: one per (path, pid)
+DEFAULT_HANDX = resolve_path(load_config()["paths"]["output"])  # datasets/preprocessed/handx_v2
+_ENVS = {}
 
 
-def open_lmdb(path):
-    # a handle must not cross a fork: DataLoader workers (other pid) open their own
+def lmdb_env(path):
+    """Read handle used by __getitem__, one per process. py-lmdb refuses to open an environment
+    twice in a process, and a handle must not cross a fork: each DataLoader worker opens its own."""
     key = (path, os.getpid())
     if key not in _ENVS:
         _ENVS[key] = lmdb.open(path, readonly=True, lock=False, readahead=False)
     return _ENVS[key]
 
 
+def read_lmdb(path, read):
+    """read(txn) with the process handle if it exists, else with a temporary one, closed at once:
+    a handle left open before the DataLoader forks would block the workers' own open."""
+    if (path, os.getpid()) in _ENVS:
+        with lmdb_env(path).begin() as txn:
+            return read(txn)
+    env = lmdb.open(path, readonly=True, lock=False, readahead=False)
+    try:
+        with env.begin() as txn:
+            return read(txn)
+    finally:
+        env.close()
+
+
 def read_keyids(data_dir, split):
     return (Path(data_dir) / "splits" / f"{split}.txt").read_text().split()
 
 
-class Bobsl198D(Dataset):
+def combine_stats(stats_list):
+    """Mean / std over the union of the train frames of several datasets (frame-weighted)."""
+    frames = np.array([float(s["frames"]) for s in stats_list])
+    means = np.stack([np.asarray(s["mean"], np.float64) for s in stats_list])
+    squares = np.stack([np.asarray(s["std"], np.float64) ** 2 for s in stats_list]) + means ** 2
+    weights = (frames / frames.sum())[:, None]
+    mean = (weights * means).sum(0)
+    std = np.sqrt(np.maximum((weights * squares).sum(0) - mean ** 2, 0))
+    return {"mean": mean.astype(np.float32), "std": std.astype(np.float32), "frames": frames.sum()}
+
+
+class _Normalized(Dataset):
+    def set_stats(self, stats):
+        self.mean = torch.as_tensor(np.asarray(stats["mean"]), dtype=torch.float32)
+        self.std = torch.as_tensor(np.asarray(stats["std"]), dtype=torch.float32)
+
+    def _sample(self, x, text, keyid):
+        x = torch.as_tensor(np.asarray(x), dtype=torch.float32)
+        x = (x - self.mean) / (self.std + EPS)
+        return {"motion_x_dict": {"x": x, "length": len(x)}, "text": text, "keyid": keyid}
+
+
+class Bobsl198D(_Normalized):
     name = "bobsl3dt"
+    test_splits = ["test_seen", "test_unseen"]
 
     def __init__(self, split, root=DEFAULT_ROOT, data_dir=DEFAULT_OUT, min_seconds=0.0, max_seconds=3.0,
                  keyids=None, stats=None):
@@ -54,12 +102,10 @@ class Bobsl198D(Dataset):
         self.is_training = split == "train"
         self.lmdb_path = str(Path(data_dir) / "lmdb")
 
-        with open_lmdb(self.lmdb_path).begin() as txn:
-            present = set(txn.cursor().iternext(keys=True, values=False))
-            if stats is None:
-                stats = pickle.loads(txn.get(b"__statistics__"))
-        self.mean = torch.as_tensor(stats["mean"], dtype=torch.float32)
-        self.std = torch.as_tensor(stats["std"], dtype=torch.float32)
+        def header(txn):
+            return set(txn.cursor().iternext(keys=True, values=False)), pickle.loads(txn.get(b"__statistics__"))
+        present, self.source_stats = read_lmdb(self.lmdb_path, header)  # stats over the BOBSL3DT train frames
+        self.set_stats(self.source_stats if stats is None else stats)
 
         keyids = read_keyids(data_dir, split) if keyids is None else keyids
         annotations = load_annotations(TEST_ANNOTATIONS if split.startswith("test") else TRAIN_ANNOTATIONS, root)
@@ -103,15 +149,64 @@ class Bobsl198D(Dataset):
     def __getitem__(self, index):
         begin, end = self.offsets[index], self.offsets[index + 1]
         j = begin + (np.random.randint(end - begin) if self.is_training else 0)
-        with open_lmdb(self.lmdb_path).begin() as txn:
+        with lmdb_env(self.lmdb_path).begin() as txn:
             record = pickle.loads(txn.get(self.segments[self.ann_segment[j]]))
-        x = torch.from_numpy(record["x"].astype(np.float32))
-        x = (x - self.mean) / (self.std + EPS)
-        return {
-            "motion_x_dict": {"x": x, "length": len(x)},
-            "text": self.texts[self.ann_text[j]],
-            "keyid": str(self.keyids[index]),
-        }
+        return self._sample(record["x"], self.texts[self.ann_text[j]], str(self.keyids[index]))
+
+
+class HandX198D(_Normalized):
+    name = "handx"
+    test_splits = ["test"]
+
+    def __init__(self, split, root=DEFAULT_HANDX, val_size=2048, seed=1234, stats=None):
+        self.split = split
+        self.is_training = split == "train"
+        self.lmdb_path = str(root)
+        source = "test" if split == "test" else "train"
+
+        def header(txn):
+            return pickle.loads(txn.get(b"__statistics__")), pickle.loads(txn.get(f"__keys__/{source}".encode()))
+        statistics, keys = read_lmdb(self.lmdb_path, header)
+        self.source_stats = {"mean": statistics["mean"], "std": statistics["std"], "frames": statistics["count"]}
+        self.set_stats(self.source_stats if stats is None else stats)
+
+        if split in ("train", "val"):  # fixed held-out clips, the same for every run with this seed
+            held_out = set(np.random.default_rng(seed).choice(len(keys), size=min(val_size, len(keys)), replace=False))
+            keys = [k for i, k in enumerate(keys) if (i in held_out) == (split == "val")]
+        self.keys = np.array(keys)
+        print(f"{self.name} {split}: {len(self.keys)} clips", flush=True)
+
+    def __len__(self):
+        return len(self.keys)
+
+    def __getitem__(self, index):
+        key = str(self.keys[index])
+        with lmdb_env(self.lmdb_path).begin() as txn:
+            record = pickle.loads(txn.get(key.encode()))
+        texts = record["texts"]
+        j = np.random.randint(len(texts)) if self.is_training else 0
+        return self._sample(np.asarray(record["x"])[: record["length"]], texts[j], key)
+
+
+class SingleSourceBatchSampler(Sampler):
+    """Batches over a ConcatDataset, each drawn from a single dataset. Each epoch, every sample
+    once; the batches of all datasets are shuffled together."""
+
+    def __init__(self, sizes, batch_size, seed=1234):
+        self.sizes, self.batch_size, self.seed, self.epoch = list(sizes), batch_size, seed, 0
+        self.offsets = np.cumsum([0] + self.sizes[:-1])
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+        batches = []
+        for offset, size in zip(self.offsets, self.sizes):
+            order = offset + rng.permutation(size)
+            batches += [order[i:i + self.batch_size].tolist() for i in range(0, size, self.batch_size)]
+        return iter([batches[i] for i in rng.permutation(len(batches))])
+
+    def __len__(self):
+        return sum(math.ceil(size / self.batch_size) for size in self.sizes)
 
 
 def collate_text_motion(batch):
