@@ -5,6 +5,7 @@
 #   sbatch jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c2 --dataset handx --split val --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance 1 2.5 5 10 15
 #   2. then the test, with that guidance only:
 #   sbatch jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c2 --dataset handx --split test --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance G
+#   (--noise std: correct size of the sampling noise, see the header of handmdm_eval198.py)
 # One hour is enough, and a short job is easier to schedule.
 #SBATCH -p 3090
 #SBATCH -N 1

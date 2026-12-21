@@ -5,11 +5,7 @@
 # Input: motions_seed<S>.npz saved by handmdm_eval198.py (a fixed random subset of the split).
 # Output, in gifs_seed<S>/ next to it: one GIF per example, real motion on the left, generated on
 #   the right, both with the hand shape (betas) of the real clip (BOBSL3DT: mean hand).
-# Also printed, over all the saved motions: speed and acceleration of the wrists and of the finger
-#   rotations, real vs generated. Speed far below the real one = motions too static; acceleration
-#   far above it = trembling. And where the hands start: distance between the wrists and distance
-#   of their midpoint to the origin at the first frame. The text does not give the start position,
-#   so one clip may differ from the real one, but the distributions should match.
+# Also printed, over all the saved motions: the measures of data/motion_stats.py, real vs generated.
 #
 #   python handmdm_visualize198.py checkpoints/handmdm198d/c2/metrics/handx/val/guidance10.0_epoch299/motions_seed1234.npz
 #   ... --pick best (or worst)   ranked by the judge (needs an .npz with "rank_m2t")
@@ -26,20 +22,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
-from scipy.spatial.transform import Rotation
 
 from data import Mano3DPlot
-from data.mano import rotation_6d_to_matrix, split_mano_6d
+from data.motion_stats import FPS, START_DISTANCE, all_stats, share_apart
 from data.retrieval_dataset import DEFAULT_HANDX, read_lmdb
-
-FPS = 30
-# Wrist = transl + root joint of the MANO rest pose. Mean hand (betas = 0), in meters: the real
-# betas move it by a few mm, negligible here.
-MANO_ROOT = {"left": np.array([-0.0957, 0.0064, 0.0062]), "right": np.array([0.0957, 0.0064, 0.0062])}
-
-
-START_DISTANCE = "start: wrist to wrist (cm)"
 
 
 def parse_args():
@@ -52,41 +38,15 @@ def parse_args():
     return parser.parse_args()
 
 
-def motion_stats(x):
-    """Mean speeds and accelerations of one [T, 198] motion, over both hands."""
-    parts, out = split_mano_6d(np.asarray(x, dtype=np.float32)), {}
-    values = {"wrist speed (cm/s)": [], "wrist acceleration (m/s2)": [],
-              "finger speed (deg/s)": [], "finger acceleration (rad/s2)": []}
-    for side in ("left", "right"):
-        velocity = np.diff(parts[f"{side}_trans"], axis=0) * FPS  # m/s (the wrist moves with transl)
-        values["wrist speed (cm/s)"].append(100 * np.linalg.norm(velocity, axis=-1).mean())
-        values["wrist acceleration (m/s2)"].append(np.linalg.norm(np.diff(velocity, axis=0) * FPS, axis=-1).mean())
-        R = rotation_6d_to_matrix(torch.as_tensor(parts[f"{side}_rotation_6d"][:, 1:])).numpy()  # 15 finger joints
-        step = np.swapaxes(R[:-1], -1, -2) @ R[1:]
-        omega = Rotation.from_matrix(step.reshape(-1, 3, 3)).as_rotvec().reshape(len(R) - 1, 15, 3) * FPS  # rad/s
-        values["finger speed (deg/s)"].append(np.degrees(np.linalg.norm(omega, axis=-1)).mean())
-        values["finger acceleration (rad/s2)"].append(np.linalg.norm(np.diff(omega, axis=0) * FPS, axis=-1).mean())
-    for name, v in values.items():
-        out[name] = float(np.mean(v))
-    left, right = (parts[f"{side}_trans"][0] + MANO_ROOT[side] for side in ("left", "right"))
-    out[START_DISTANCE] = 100 * float(np.linalg.norm(right - left))
-    out["start: wrists to origin (cm)"] = 100 * float(np.linalg.norm((left + right) / 2))
-    return out
-
-
 def print_stats(data):
-    usable = [i for i, n in enumerate(data["length"]) if n >= 3]  # an acceleration needs 3 frames
-    stats = {side: [motion_stats(data[side][i][: data["length"][i]]) for i in usable] for side in ("real", "generated")}
-    print(f"{len(usable)} motions, mean (median)")
+    real, gen = (all_stats([x[:n] for x, n in zip(data[side], data["length"])]) for side in ("real", "generated"))
+    print(f"{len(real[START_DISTANCE])} motions, mean (median)")
     print(f"{'':30s}{'real':>18s}{'generated':>18s}{'ratio of means':>16s}")
-    for name in stats["real"][0]:
-        real, gen = (np.array([s[name] for s in stats[side]]) for side in ("real", "generated"))
-        print(f"{name:30s}{f'{real.mean():.2f} ({np.median(real):.2f})':>18s}"
-              f"{f'{gen.mean():.2f} ({np.median(gen):.2f})':>18s}{gen.mean() / real.mean():>16.2f}")
-    real, gen = (np.array([s[START_DISTANCE] for s in stats[side]]) for side in ("real", "generated"))
-    limit = np.percentile(real, 95)
-    print(f"hands starting more than {limit:.0f} cm apart (5% of the real motions): "
-          f"{100 * np.mean(gen > limit):.0f}% of the generated ones")
+    for name in real:
+        cells = [f"{v.mean():.2f} ({np.median(v):.2f})" for v in (real[name], gen[name])]
+        print(f"{name:30s}{cells[0]:>18s}{cells[1]:>18s}{gen[name].mean() / real[name].mean():>16.2f}")
+    limit, share = share_apart(real, gen)
+    print(f"hands starting more than {limit:.0f} cm apart (5% of the real motions): {share:.0f}% of the generated ones")
 
 
 def pick_examples(data, n, how):

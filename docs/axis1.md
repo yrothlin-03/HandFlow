@@ -324,6 +324,8 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 - **Normalisation du juge** avec ses propres statistiques, et non celles du générateur (différentes entre c1, c2 et c3).
 - **`""` complété à 3 tokens** pour un modèle entraîné sur HandX seul. À l'entraînement, un texte supprimé est complété comme le reste de son batch, et ces positions décalent celles des frames. Avec le token seul de `eval.py`, la sortie sans texte serait fausse (écart max 1,3 pour un écart-type de 1,03, contre 0 avec la complétion), et la guidance multiplierait l'erreur par 14.
 - **Guidance** : 15 a été choisie par HandMDM pour BOBSL3DT. Pour HandX, on compare 1 / 2,5 / 5 / 10 / 15 **sur la val**, puis un seul passage sur le test.
+- **Bruit du sampler** : `--noise variance` (HandMDM, défaut) ou `std` (taille correcte, voir §7, c2). Résultats rangés à part (`..._std`).
+- **Mesures de mouvement** (`data/motion_stats.py`) affichées à côté des scores : vitesses et écartement de départ, généré / réel. Le juge ne les voit pas.
 - **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
 - 200 mouvements générés et réels sont gardés par run pour les visualisations, avec le rang que le juge donne au bon texte (1 = premier).
 
@@ -390,13 +392,22 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 - **Guidance 10 pour c2 sur HandX** : meilleure en m2t et en FID, à égalité avec 5 en m2m. L'écart avec 5 est modeste (2 points de R@1, incertitude d'environ 1 point par score), celui avec 15 est net.
 - c2 atteint 32 % du R@1 des vrais mouvements et 59 % de leur R@10.
 - Même protocole pour c1 et c3 : guidance choisie sur la val de chaque dataset, puis test.
-- À creuser : le FID est le plus mauvais à guidance 1. Hypothèse, non testée : le sampler de HandMDM ajoute trop peu de bruit (variance au lieu de sa racine, §5.2), ce qui moyennerait les mouvements.
+- Le FID est le plus mauvais à guidance 1 : voir le bruit du sampler ci-dessous.
 
-**Ce que montrent les mouvements de c2** (guidance 10, 200 clips de val ; médianes, réel → généré) :
-- poignets trop rapides : 11,7 → 20,0 cm/s (moyenne ×3 : quelques clips partent très loin) ;
-- doigts trop lents : 82 → 40 °/s, et pas de tremblements (accélération 53 → 16 rad/s²) ;
-- sur les GIFs, mains parfois placées trop loin l'une de l'autre dès la frame 1. Le texte ne donne pas la position de départ, donc un écart avec le vrai clip n'est pas une erreur en soi ; c'est la distribution des distances qu'il faut comparer (mesure ajoutée au script, à lancer).
-- Hypothèse à vérifier : la guidance exagère les **translations**. HandMDM ne prédit que des rotations (§3 : pas de position), renormalisées au décodage, donc il supporte une guidance de 15 ; nos 198D ajoutent des positions en mètres, que rien ne borne. Test : comparer ces mesures aux 5 guidances. Si c'est confirmé : guidance plus faible sur les 6 dimensions de translation.
+**Ce que montrent les mouvements de c2** (200 clips de val, moyenne générée / moyenne réelle ; 1 = comme les vrais) :
+
+| Guidance | 1 | 2,5 | 5 | 10 | 15 |
+|---|---|---|---|---|---|
+| Vitesse des poignets | 0,33 | 0,82 | 1,59 | 3,00 | 4,36 |
+| Vitesse des doigts | 0,13 | 0,22 | 0,34 | 0,57 | 0,80 |
+| Écart entre les poignets, frame 1 (réel : 25 cm) | 0,83 | 1,05 | 1,24 | 1,29 | 1,24 |
+| Clips démarrant à plus de 42 cm d'écart (réel : 5 %) | 3 % | 10 % | 22 % | 26 % | 22 % |
+
+- **Mains trop écartées au départ dans un quart des clips à guidance 10**, contre 5 % pour les vrais. C'est lié à la guidance (3 % à guidance 1), et repasser à 5 n'y change presque rien.
+- **À guidance 1, les mains sont presque figées**, alors qu'un modèle de diffusion bien échantillonné devrait y retrouver les vitesses réelles. Aucune guidance ne convient : quand les doigts se rapprochent du réel, les poignets partent beaucoup trop loin (visible sur les GIFs, parfois dès la frame 1).
+- **Cause probable : le bruit du sampler de HandMDM** (§5.2). À chaque pas, il ajoute un bruit de taille *variance* au lieu de sa racine (ex. pas 50 : 0,031 au lieu de 0,175). Vérifié sur un cas dont la réponse est connue (données gaussiennes, débruiteur optimal) : le sampler d'origine ne restitue que 6 à 21 % de l'écart-type réel, avec la racine 87 à 98 %. Trop peu de bruit ramène vers le mouvement moyen, et une guidance forte compense en exagérant.
+- **Pourquoi les poignets surtout** (hypothèse) : HandMDM ne prédit que des rotations (§3), renormalisées au décodage ; nos 198D ajoutent des positions en mètres, que rien ne borne.
+- **À tester sur c2** : `--noise std` (racine de la variance), au moment de générer seulement, sans réentraîner. Par défaut, le script garde le bruit de HandMDM. Guidance à rechoisir sur la val.
 
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
@@ -425,7 +436,7 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
 | 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; juge BOBSL3DT (20 ép.) en cours, commun facultatif |
 | 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | à faire |
-| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : test de c2 (guidance 10 choisie sur la val, §7), choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
+| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : c2 : tester le bruit corrigé sur la val (`--noise std`, §7), puis test ; choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
 Priorité donnée par Léore : faire **proprement les axes 1 et 2** avant l'axe 3.
@@ -466,7 +477,8 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
 | `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t` et `gt_FID_halves` ; sans scores de fluidité ni rendu |
 | `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
-| `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; vitesses et accélérations |
+| `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
+| `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
 | `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |
 | `data/check_bobsl3dt.py` | — | Écrit | vérifie qu'un split est complet : ids annotés, frames lues = attendues, fichiers présents |

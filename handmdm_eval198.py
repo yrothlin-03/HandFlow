@@ -21,6 +21,12 @@
 #   - Several guidance weights and seeds per run (real motions and texts are encoded once), the seed
 #     being reset before each generation. HandMDM's guidance (15) was chosen for BOBSL3DT: for HandX,
 #     compare values on --split val, never on test.
+#   - --noise std: HandMDM's sampler adds noise of size posterior_variance where DDPM needs its square
+#     root (models/handmdm/diffusion.py keeps the original behaviour). With too little noise the
+#     samples shrink towards the average motion: hands almost still at guidance 1. The default
+#     ("variance") is HandMDM's; "std" is the correct size. Sampling only, no retraining.
+#   - Printed next to the scores: speeds and start distance of the generated motions over those of the
+#     real ones (data/motion_stats.py, on a fixed subset), which the judge does not measure.
 #   - Generated motions are not cached (HandX test: 460 MB per run); --save-motions keeps a fixed
 #     random subset for the visualizations (handmdm_visualize198.py), with the real motions and
 #     the rank the judge gives to the right text (1 = first), to pick successes and failures.
@@ -39,11 +45,13 @@ import torch
 from data.bobsl3dt_loader import DEFAULT_ROOT, collate_tensor_with_padding, collate_text_motion, length_to_mask
 from data.convert_bobsl3dt import DEFAULT_OUT
 from data.generation_dataset import DEFAULT_HANDX_CLIP, Bobsl198DGen, HandX198DGen
+from data.motion_stats import FINGER_SPEED, START_DISTANCE, WRIST_SPEED, all_stats, share_apart
 from data.retrieval_dataset import DEFAULT_HANDX, EPS, Bobsl198D, HandX198D, read_keyids
 from handmdm_eval import RANKS, chunks, compute_metrics, table_row
 from handmdm_inference import build_diffusion, set_seed
 from models.thmr import TextToEmb, collate_x_dict, get_sim_matrix, load_thmr, save_metric
 
+N_STATS = 200  # motions used for the motion measures
 TEXT_TOKENS = {"bobsl3dt": 1, "handx": 3}  # CLIP tokens per text (data/generation_dataset.py)
 
 
@@ -56,6 +64,7 @@ def parse_args():
     parser.add_argument("--dataset", choices=list(TEXT_TOKENS), required=True)
     parser.add_argument("--split", required=True, help="handx: val, test | bobsl3dt: val, test_seen, test_unseen")
     parser.add_argument("--guidance", type=float, nargs="+", default=[15.0])
+    parser.add_argument("--noise", choices=["variance", "std"], default="variance", help="sampling noise (see header)")
     parser.add_argument("--seeds", type=int, nargs="+", default=[1234])
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--save-motions", type=int, default=200, help="motions saved per run, 0 = none")
@@ -149,6 +158,11 @@ def encode_texts(judge, text_model, texts, batch_size, device):
     return torch.cat(latents)
 
 
+def subset(n_total, n):
+    """A fixed random subset, the same for every model."""
+    return np.sort(np.random.default_rng(0).permutation(n_total)[:n])
+
+
 def text_ranks(result):
     """Rank of the right text among the unique texts for each generated motion (1 = first)."""
     sims = get_sim_matrix(result["gen_latents"], result["text_latents"]).cpu().numpy()
@@ -157,8 +171,8 @@ def text_ranks(result):
 
 
 def save_motions(path, n, gen_data, motions, texts, keyids, ranks):
-    """A fixed random subset (the same for every model), generated and real, in raw 198D."""
-    idx = np.sort(np.random.default_rng(0).permutation(len(motions))[:n])
+    """A fixed random subset, generated and real, in raw 198D."""
+    idx = subset(len(motions), n)
     np.savez(path, generated=collate_tensor_with_padding([motions[i] for i in idx]).numpy(),
              real=collate_tensor_with_padding([gen_data[int(i)]["x"] for i in idx]).numpy(),
              length=np.array([len(motions[i]) for i in idx]), rank_m2t=ranks[idx],
@@ -174,6 +188,8 @@ def main():
     diffusion = build_diffusion(args.run_dir, ckpt["state_dict"]).to(device)
     run_cfg = json.loads((args.run_dir / "config.json").read_text())
     epoch = ckpt["epoch"]
+    if args.noise == "std":  # only used as the size of the sampling noise
+        diffusion.posterior_variance = diffusion.posterior_variance.sqrt()
 
     # Judge, its text model and its statistics
     judge, judge_cfg, judge_epoch = load_thmr(args.judge_dir, args.judge_ckpt, device=device)
@@ -198,10 +214,12 @@ def main():
         "text_latents": encode_texts(judge, text_model, unique_texts, args.batch_size, device),
     }
     del samples
+    stats_idx = subset(len(texts), N_STATS)
+    real_stats = all_stats([gen_data[int(i)]["x"] for i in stats_idx])
 
     runs = []
     for guidance in args.guidance:
-        out_dir = args.run_dir / "metrics" / args.dataset / args.split / f"guidance{guidance}_epoch{epoch}"
+        out_dir = args.run_dir / "metrics" / args.dataset / args.split / f"guidance{guidance}_epoch{epoch}{'_std' if args.noise == 'std' else ''}"
         out_dir.mkdir(parents=True, exist_ok=True)
         for seed in args.seeds:
             t0 = time.time()
@@ -213,6 +231,10 @@ def main():
                 save_motions(out_dir / f"motions_seed{seed}.npz", args.save_motions, gen_data, motions, texts, keyids,
                              text_ranks(result))
             metrics = compute_metrics(result)
+            gen_stats = all_stats([motions[i] for i in stats_idx])
+            for name in real_stats:
+                metrics[f"motion/{name} generated/real"] = round(float(gen_stats[name].mean() / real_stats[name].mean()), 3)
+            limit, metrics["motion/start apart %"] = share_apart(real_stats, gen_stats)
             row = table_row(metrics)
             save_metric(out_dir / f"metrics_{args.judge_dir.name}_epoch{judge_epoch}_seed{seed}.yaml", metrics, metric_str=row)
             runs.append((guidance, seed, metrics))
@@ -220,8 +242,12 @@ def main():
                 print(f"real motions -> texts (m2t reference) {[metrics[f'gt_m2t/{r}'] for r in RANKS]} | "
                       f"FID between real halves {metrics['gt_FID_halves']} | "
                       f"chance R@1 {100 / len(unique_texts):.2f} R@10 {1000 / len(unique_texts):.2f}")
-                print("guidance seed | m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID | generation time")
-            print(f"{guidance:>8} {seed} | {row} | {minutes:.1f} min", flush=True)
+                print(f"sampling noise: {args.noise} | motion measures = generated / real (1 = as the real motions); "
+                      f"apart = hands starting more than {limit:.0f} cm apart (real: 5%)")
+                print("guidance seed | m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID | wrist speed, finger speed, "
+                      "start distance, apart | generation time")
+            ratios = " ".join(f"{metrics[f'motion/{k} generated/real']:.2f}" for k in (WRIST_SPEED, FINGER_SPEED, START_DISTANCE))
+            print(f"{guidance:>8} {seed} | {row} | {ratios} {metrics['motion/start apart %']:.0f}% | {minutes:.1f} min", flush=True)
 
     if len(args.seeds) > 1:
         print("mean ± std over the seeds")
