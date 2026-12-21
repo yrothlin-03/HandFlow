@@ -327,7 +327,7 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 - **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
 - 200 mouvements générés et réels sont gardés par run pour les visualisations, avec le rang que le juge donne au bon texte (1 = premier).
 
-**Regarder les mouvements** (`handmdm_visualize198.py`, partition CPU) : GIFs réel | généré côte à côte (`Mano3DPlot` de Yanic) avec le texte complet, sur des exemples au hasard, les mieux ou les moins bien classés par le juge (`--pick`). Affiche aussi, sur les 200 mouvements, la vitesse et l'accélération des poignets et des doigts, réel contre généré : vitesse trop basse = mains figées, accélération trop haute = tremblements.
+**Regarder les mouvements** (`handmdm_visualize198.py`, partition CPU) : GIFs réel | généré côte à côte (`Mano3DPlot` de Yanic) avec le texte complet, sur des exemples au hasard, les mieux ou les moins bien classés par le juge (`--pick`). Affiche aussi, sur les 200 mouvements, la vitesse et l'accélération des poignets et des doigts, réel contre généré : vitesse trop basse = mains figées, accélération trop haute = tremblements ; et la distance entre les poignets à la première frame.
 
 Vérifié en local sur données factices : `gt_m2t` et `gt_FID_halves` identiques à ceux de `tmr_train.py` ; mêmes mouvements que le code d'origine avec 1 token ; vrais mouvements donnés comme générés → m2m R@1 100, FID 0.
 
@@ -391,6 +391,12 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 - c2 atteint 32 % du R@1 des vrais mouvements et 59 % de leur R@10.
 - Même protocole pour c1 et c3 : guidance choisie sur la val de chaque dataset, puis test.
 - À creuser : le FID est le plus mauvais à guidance 1. Hypothèse, non testée : le sampler de HandMDM ajoute trop peu de bruit (variance au lieu de sa racine, §5.2), ce qui moyennerait les mouvements.
+
+**Ce que montrent les mouvements de c2** (guidance 10, 200 clips de val ; médianes, réel → généré) :
+- poignets trop rapides : 11,7 → 20,0 cm/s (moyenne ×3 : quelques clips partent très loin) ;
+- doigts trop lents : 82 → 40 °/s, et pas de tremblements (accélération 53 → 16 rad/s²) ;
+- sur les GIFs, mains parfois placées trop loin l'une de l'autre dès la frame 1. Le texte ne donne pas la position de départ, donc un écart avec le vrai clip n'est pas une erreur en soi ; c'est la distribution des distances qu'il faut comparer (mesure ajoutée au script, à lancer).
+- Hypothèse à vérifier : la guidance exagère les **translations**. HandMDM ne prédit que des rotations (§3 : pas de position), renormalisées au décodage, donc il supporte une guidance de 15 ; nos 198D ajoutent des positions en mètres, que rien ne borne. Test : comparer ces mesures aux 5 guidances. Si c'est confirmé : guidance plus faible sur les 6 dimensions de translation.
 
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
