@@ -4,14 +4,16 @@
 #   sbatch jobs/tmr_train.sbatch --run-dir checkpoints/tmr198d/speedtest --epochs 1 --max-steps 2000 --eval-test
 #   sbatch jobs/tmr_train.sbatch --run-dir checkpoints/tmr198d/common --epochs 10 --eval-test
 #   sbatch jobs/tmr_train.sbatch --datasets bobsl3dt --run-dir checkpoints/tmr198d/bobsl --epochs 10 --eval-test
-# Killed by the time limit? Resubmit the same line with --resume: it restarts after the last epoch.
+# Killed by the time limit (36 h: QOS maximum per job, although the partition allows 2 days)?
+# Resubmit the same line with --resume: it restarts after the last epoch.
+# Short jobs (eval): sbatch --time=01:00:00 jobs/tmr_train.sbatch ... (sbatch options override the #SBATCH lines)
 #SBATCH -p 3090
 #SBATCH -N 1
 #SBATCH -n 1
 #SBATCH -c 4
 #SBATCH --mem=48G
 #SBATCH --gres=gpu:1
-#SBATCH --time=48:00:00
+#SBATCH --time=36:00:00
 #SBATCH --job-name=tmr_train
 #SBATCH --output=/home/infres/tpalagi-24/HandFlow/logs/tmr_train/%x_%j.out
 #SBATCH --error=/home/infres/tpalagi-24/HandFlow/logs/tmr_train/%x_%j.err
