@@ -325,7 +325,9 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 - **`""` complété à 3 tokens** pour un modèle entraîné sur HandX seul. À l'entraînement, un texte supprimé est complété comme le reste de son batch, et ces positions décalent celles des frames. Avec le token seul de `eval.py`, la sortie sans texte serait fausse (écart max 1,3 pour un écart-type de 1,03, contre 0 avec la complétion), et la guidance multiplierait l'erreur par 14.
 - **Guidance** : 15 a été choisie par HandMDM pour BOBSL3DT. Pour HandX, on compare 1 / 2,5 / 5 / 10 / 15 **sur la val**, puis un seul passage sur le test.
 - **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
-- 200 mouvements générés et réels sont gardés par run pour les visualisations.
+- 200 mouvements générés et réels sont gardés par run pour les visualisations, avec le rang que le juge donne au bon texte (1 = premier).
+
+**Regarder les mouvements** (`handmdm_visualize198.py`, partition CPU) : GIFs réel | généré côte à côte (`Mano3DPlot` de Yanic) avec le texte complet, sur des exemples au hasard, les mieux ou les moins bien classés par le juge (`--pick`). Affiche aussi, sur les 200 mouvements, la vitesse et l'accélération des poignets et des doigts, réel contre généré : vitesse trop basse = mains figées, accélération trop haute = tremblements.
 
 Vérifié en local sur données factices : `gt_m2t` et `gt_FID_halves` identiques à ceux de `tmr_train.py` ; mêmes mouvements que le code d'origine avec 1 token ; vrais mouvements donnés comme générés → m2m R@1 100, FID 0.
 
@@ -373,6 +375,23 @@ FID identique ; R@1 et R@3 environ 1.5 écart-type au-dessus, soit 3 à 4 exempl
 
 Lecture : les générations sont presque aussi bien reconnues par THMR que les vrais mouvements (m2t R@10 = 75.9 contre 79.3). Le FID génération/réel est sous le FID réel/réel entre deux moitiés : avec 87 exemples, le FID est très bruité. À comparer au Table 2 du papier. `32.npy` manquait : les textes ont été encodés à la volée avec CLIP ViT-B/32, le même modèle que les auteurs, donc l'écart attendu est de l'ordre de l'arrondi.
 
+**Résultat (c2) sur la val HandX : choix de la guidance** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
+
+| Guidance | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@10 | FID |
+|---|---|---|---|---|---|---|
+| 1 | 1,9 | 4,2 | 9,7 | 1,2 | 8,1 | 0,75 |
+| 2,5 | 12,1 | 22,1 | 37,7 | 6,9 | 25,8 | 0,33 |
+| 5 | 19,4 | 34,3 | 52,9 | 10,4 | 34,4 | 0,20 |
+| **10 (retenue)** | **21,4** | **36,2** | **56,0** | **10,9** | **34,9** | **0,16** |
+| 15 (HandMDM) | 17,0 | 31,4 | 50,6 | 7,6 | 30,4 | 0,18 |
+| vrais mouvements | 67,5 | 83,2 | 94,4 | | | 0,026 (deux moitiés) |
+| hasard | 0,05 | | 0,49 | 0,05 | 0,49 | |
+
+- **Guidance 10 pour c2 sur HandX** : meilleure en m2t et en FID, à égalité avec 5 en m2m. L'écart avec 5 est modeste (2 points de R@1, incertitude d'environ 1 point par score), celui avec 15 est net.
+- c2 atteint 32 % du R@1 des vrais mouvements et 59 % de leur R@10.
+- Même protocole pour c1 et c3 : guidance choisie sur la val de chaque dataset, puis test.
+- À creuser : le FID est le plus mauvais à guidance 1. Hypothèse, non testée : le sampler de HandMDM ajoute trop peu de bruit (variance au lieu de sa racine, §5.2), ce qui moyennerait les mouvements.
+
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
 - grandes translations ;
@@ -400,7 +419,7 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
 | 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; juge BOBSL3DT (20 ép.) en cours, commun facultatif |
 | 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | à faire |
-| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : noter c2 (`handmdm_eval198.py`, §6.6 : guidance sur la val, puis test), choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
+| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : test de c2 (guidance 10 choisie sur la val, §7), choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
 Priorité donnée par Léore : faire **proprement les axes 1 et 2** avant l'axe 3.
@@ -441,6 +460,8 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
 | `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t` et `gt_FID_halves` ; sans scores de fluidité ni rendu |
 | `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
+| `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; vitesses et accélérations |
+| `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |
 | `data/check_bobsl3dt.py` | — | Écrit | vérifie qu'un split est complet : ids annotés, frames lues = attendues, fichiers présents |
 | `data/check_handx_conventions.py` | — | Écrit | mesure les conventions des fichiers HandX bruts (main au repos, repère, unité) |

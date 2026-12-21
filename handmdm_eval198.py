@@ -22,7 +22,8 @@
 #     being reset before each generation. HandMDM's guidance (15) was chosen for BOBSL3DT: for HandX,
 #     compare values on --split val, never on test.
 #   - Generated motions are not cached (HandX test: 460 MB per run); --save-motions keeps a fixed
-#     random subset, with the real motions, for the visualizations.
+#     random subset for the visualizations (handmdm_visualize198.py), with the real motions and
+#     the rank the judge gives to the right text (1 = first), to pick successes and failures.
 #
 #   python handmdm_eval198.py --run-dir checkpoints/handmdm198d/c2 --dataset handx --split val \
 #       --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance 1 2.5 5 10 15
@@ -41,7 +42,7 @@ from data.generation_dataset import DEFAULT_HANDX_CLIP, Bobsl198DGen, HandX198DG
 from data.retrieval_dataset import DEFAULT_HANDX, EPS, Bobsl198D, HandX198D, read_keyids
 from handmdm_eval import RANKS, chunks, compute_metrics, table_row
 from handmdm_inference import build_diffusion, set_seed
-from models.thmr import TextToEmb, collate_x_dict, load_thmr, save_metric
+from models.thmr import TextToEmb, collate_x_dict, get_sim_matrix, load_thmr, save_metric
 
 TEXT_TOKENS = {"bobsl3dt": 1, "handx": 3}  # CLIP tokens per text (data/generation_dataset.py)
 
@@ -148,12 +149,19 @@ def encode_texts(judge, text_model, texts, batch_size, device):
     return torch.cat(latents)
 
 
-def save_motions(path, n, gen_data, motions, texts, keyids):
+def text_ranks(result):
+    """Rank of the right text among the unique texts for each generated motion (1 = first)."""
+    sims = get_sim_matrix(result["gen_latents"], result["text_latents"]).cpu().numpy()
+    right = np.searchsorted(result["unique_texts"], result["texts"])  # unique_texts is sorted
+    return 1 + (sims > sims[np.arange(len(sims)), right][:, None]).sum(1)
+
+
+def save_motions(path, n, gen_data, motions, texts, keyids, ranks):
     """A fixed random subset (the same for every model), generated and real, in raw 198D."""
     idx = np.sort(np.random.default_rng(0).permutation(len(motions))[:n])
     np.savez(path, generated=collate_tensor_with_padding([motions[i] for i in idx]).numpy(),
              real=collate_tensor_with_padding([gen_data[int(i)]["x"] for i in idx]).numpy(),
-             length=np.array([len(motions[i]) for i in idx]),
+             length=np.array([len(motions[i]) for i in idx]), rank_m2t=ranks[idx],
              texts=np.array([texts[i] for i in idx]), keyids=np.array([keyids[i] for i in idx]))
 
 
@@ -200,9 +208,10 @@ def main():
             set_seed(seed)
             motions = generate(diffusion, gen_data, guidance, n_tokens, args.batch_size)
             minutes = (time.time() - t0) / 60
-            if args.save_motions:
-                save_motions(out_dir / f"motions_seed{seed}.npz", args.save_motions, gen_data, motions, texts, keyids)
             result["gen_latents"] = encode_motions(judge, [(x - mean) / (std + EPS) for x in motions], args.batch_size, device)
+            if args.save_motions:
+                save_motions(out_dir / f"motions_seed{seed}.npz", args.save_motions, gen_data, motions, texts, keyids,
+                             text_ranks(result))
             metrics = compute_metrics(result)
             row = table_row(metrics)
             save_metric(out_dir / f"metrics_{args.judge_dir.name}_epoch{judge_epoch}_seed{seed}.yaml", metrics, metric_str=row)
