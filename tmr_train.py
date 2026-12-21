@@ -63,6 +63,7 @@ from models.thmr import (
     get_sim_matrix,
     length_to_mask,
 )
+from models.thmr.tmr import collate_tensor_with_padding
 
 NFEATS = 198
 RANKS = ["R01", "R02", "R03", "R05", "R10"]
@@ -110,6 +111,7 @@ def parse_args():
     parser.add_argument("--resume", action="store_true", help="continue from <run-dir>/logs/checkpoints/last.ckpt")
     parser.add_argument("--eval-test", action="store_true", help="evaluate on the test splits at the end")
     parser.add_argument("--eval-test-only", action="store_true")
+    parser.add_argument("--no-text-cache", action="store_true", help="encode BOBSL3DT texts at every batch")
     return parser.parse_args()
 
 
@@ -121,14 +123,32 @@ def seed_everything(seed):
 
 class TextFeatures:
     """DistilBERT token embeddings (THMR text encoder input) + MPNet sentence embeddings
-    (filtering of wrong negatives), computed on the fly for a list of texts."""
+    (filtering of wrong negatives) for a list of texts. Texts given to precompute() are encoded
+    once and kept on the GPU, like TMR's precomputed embeddings (BOBSL3DT: ~17k unique texts);
+    the others (HandX: ~400k long texts) are encoded on the fly."""
 
     def __init__(self, token_model, sent_model, device):
         self.tokens = TextToEmb(token_model, device=device)
         self.sentences = TextToEmb(sent_model, mean_pooling=True, device=device)
         self.device = device
+        self.cache = {}
+
+    @torch.no_grad()
+    def precompute(self, texts, batch_size=256):
+        texts = [t for t in dict.fromkeys(texts) if t not in self.cache]
+        for begin in range(0, len(texts), batch_size):
+            chunk = texts[begin:begin + batch_size]
+            out, sent = self.tokens(chunk), self.sentences(chunk)
+            for i, text in enumerate(chunk):  # clone: do not keep the padded batch alive
+                self.cache[text] = (out["x"][i, :out["length"][i]].clone(), sent[i].clone())
 
     def __call__(self, texts):
+        if self.cache and all(t in self.cache for t in texts):
+            tokens = [self.cache[t][0] for t in texts]
+            length = [len(x) for x in tokens]
+            text_x_dict = {"x": collate_tensor_with_padding(tokens), "length": length,
+                           "mask": length_to_mask(length, device=self.device)}
+            return text_x_dict, torch.stack([self.cache[t][1] for t in texts])
         out = self.tokens(texts)
         length = out["length"].tolist()
         text_x_dict = {"x": out["x"], "length": length, "mask": length_to_mask(length, device=self.device)}
@@ -172,11 +192,14 @@ def make_datasets(args):
 def train_epoch(model, loader, optimizer, text_features, args, epoch, global_step):
     model.train()
     sums, count, t0 = {}, 0, time.time()
+    timing, t_prev = {"data": 0.0, "text": 0.0, "model": 0.0}, time.time()  # seconds, summed over steps
     n_steps = min(len(loader), args.max_steps) if args.max_steps else len(loader)
     for step, batch in enumerate(loader):
         if step >= n_steps:
             break
+        t_batch = time.time()
         batch = to_device(batch, text_features, args.device)
+        t_text = time.time()
         losses = model.compute_loss(batch)
         optimizer.zero_grad(set_to_none=True)
         losses["loss"].backward()
@@ -184,13 +207,18 @@ def train_epoch(model, loader, optimizer, text_features, args, epoch, global_ste
         global_step += 1
 
         for k, v in losses.items():
-            sums[k] = sums.get(k, 0.0) + v.item()
+            sums[k] = sums.get(k, 0.0) + v.item()  # .item() waits for the GPU: step time is complete
         count += 1
+        timing["data"] += t_batch - t_prev
+        timing["text"] += t_text - t_batch
+        t_prev = time.time()
+        timing["model"] += t_prev - t_text
         if (step + 1) % args.log_every == 0 or step + 1 == n_steps:
             speed = (step + 1) / (time.time() - t0)
             print(f"epoch {epoch} step {step + 1}/{n_steps} | "
                   + " ".join(f"{k} {sums[k] / count:.4f}" for k in sorted(sums))
-                  + f" | {speed:.1f} it/s, epoch ETA {(n_steps - step - 1) / speed / 60:.0f} min", flush=True)
+                  + f" | {speed:.1f} it/s, epoch ETA {(n_steps - step - 1) / speed / 60:.0f} min | ms per step: "
+                  + ", ".join(f"{k} {1000 * v / count:.0f}" for k, v in timing.items()), flush=True)
     return {f"train_{k}": v / count for k, v in sums.items()}, global_step
 
 
@@ -268,7 +296,7 @@ def append_csv(path, row):
 def run_test(model, args, stats, text_features):
     results = {}
     for name in args.datasets:
-        for split in {"bobsl3dt": Bobsl198D, "handx": HandX198D}[name].test_splits:
+        for split in {"bobsl3dt": Bobsl198D, "handx": HandX198D}[name].eval_splits:
             dataset = make_dataset(name, split, args)
             dataset.set_stats(stats)
             metrics = evaluate_gt(model, dataset, text_features, args.batch_size, args.device)
@@ -299,6 +327,11 @@ def main():
         return
 
     trains, vals, stats = make_datasets(args)
+    bobsl_texts = [t for d in trains + vals if isinstance(d, Bobsl198D) for t in d.texts]
+    if bobsl_texts and not args.no_text_cache:
+        t0 = time.time()
+        text_features.precompute(bobsl_texts)
+        print(f"{len(text_features.cache)} BOBSL3DT texts encoded and kept on the GPU in {time.time() - t0:.0f} s", flush=True)
     args.run_dir.mkdir(parents=True, exist_ok=True)
     np.savez(args.run_dir / "motion_stats.npz", mean=stats["mean"], std=stats["std"])
     config = {

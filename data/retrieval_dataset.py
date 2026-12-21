@@ -94,7 +94,7 @@ class _Normalized(Dataset):
 
 class Bobsl198D(_Normalized):
     name = "bobsl3dt"
-    test_splits = ["test_seen", "test_unseen"]
+    eval_splits = ["test_seen", "test_unseen"]  # splits evaluated by tmr_train.py --eval-test
 
     def __init__(self, split, root=DEFAULT_ROOT, data_dir=DEFAULT_OUT, min_seconds=0.0, max_seconds=3.0,
                  keyids=None, stats=None):
@@ -156,7 +156,7 @@ class Bobsl198D(_Normalized):
 
 class HandX198D(_Normalized):
     name = "handx"
-    test_splits = ["test"]
+    eval_splits = ["val", "test"]  # val (held-out train clips): reference for the test
 
     def __init__(self, split, root=DEFAULT_HANDX, val_size=2048, seed=1234, stats=None):
         self.split = split

@@ -11,7 +11,7 @@
 #SBATCH -c 4
 #SBATCH --mem=48G
 #SBATCH --gres=gpu:1
-#SBATCH --time=24:00:00
+#SBATCH --time=48:00:00
 #SBATCH --job-name=tmr_train
 #SBATCH --output=/home/infres/tpalagi-24/HandFlow/logs/tmr_train/%x_%j.out
 #SBATCH --error=/home/infres/tpalagi-24/HandFlow/logs/tmr_train/%x_%j.err
