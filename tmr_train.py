@@ -22,6 +22,10 @@
 #   - Run directory in THMR's layout (config.json with "model" and "data", logs/checkpoints/
 #     last.ckpt with motion_encoder.* / text_encoder.* keys): models.thmr.load_thmr reads it.
 #     The motion mean / std used for normalization are saved in motion_stats.npz.
+#   - Filtering of wrong negatives (TMR: MPNet text cosine, thresholds 0.80 in training, 0.95 in
+#     the val metrics) per dataset: THMR's values for BOBSL3DT, none for HandX, whose templated
+#     texts all pass both thresholds (see HandX198D). MPNet is then not run on HandX texts.
+#     Training log: contrastive loss per dataset (0 would mean no negative left).
 #   - --eval-test: R@k of the real test motions to their texts and FID between two halves of
 #     them, computed like gt_m2t / gt_FID_halves in handmdm_eval.py (BOBSL3DT: comparable to THMR).
 #
@@ -64,6 +68,8 @@ from models.thmr import (
     length_to_mask,
 )
 from models.thmr.tmr import collate_tensor_with_padding
+
+DATASETS = {"bobsl3dt": Bobsl198D, "handx": HandX198D}
 
 NFEATS = 198
 RANKS = ["R01", "R02", "R03", "R05", "R10"]
@@ -142,23 +148,29 @@ class TextFeatures:
             for i, text in enumerate(chunk):  # clone: do not keep the padded batch alive
                 self.cache[text] = (out["x"][i, :out["length"][i]].clone(), sent[i].clone())
 
-    def __call__(self, texts):
+    def __call__(self, texts, sentences=True):
         if self.cache and all(t in self.cache for t in texts):
             tokens = [self.cache[t][0] for t in texts]
             length = [len(x) for x in tokens]
             text_x_dict = {"x": collate_tensor_with_padding(tokens), "length": length,
                            "mask": length_to_mask(length, device=self.device)}
-            return text_x_dict, torch.stack([self.cache[t][1] for t in texts])
+            return text_x_dict, torch.stack([self.cache[t][1] for t in texts]) if sentences else None
         out = self.tokens(texts)
         length = out["length"].tolist()
         text_x_dict = {"x": out["x"], "length": length, "mask": length_to_mask(length, device=self.device)}
-        return text_x_dict, self.sentences(texts)
+        return text_x_dict, self.sentences(texts) if sentences else None
 
 
-def to_device(batch, text_features, device):
+def to_device(batch, model, text_features, device):
+    """Batch on the device, with the filtering of wrong negatives of its dataset (batches come
+    from a single dataset). sent_emb = None: no filtering (TMR's InfoNCE_with_filtering)."""
+    source = DATASETS[batch["dataset"]]
+    model.contrastive_loss_fn.threshold_selfsim = source.threshold_selfsim
+    needs_sentences = source.threshold_selfsim is not None or source.threshold_selfsim_metrics is not None
     motion = batch["motion_x_dict"]
-    text_x_dict, sent_emb = text_features(batch["text"])
+    text_x_dict, sent_emb = text_features(batch["text"], sentences=needs_sentences)
     return {
+        "dataset": batch["dataset"],
         "motion_x_dict": {"x": motion["x"].to(device, non_blocking=True), "length": motion["length"],
                           "mask": motion["mask"].to(device, non_blocking=True)},
         "text_x_dict": text_x_dict,
@@ -193,12 +205,13 @@ def train_epoch(model, loader, optimizer, text_features, args, epoch, global_ste
     model.train()
     sums, count, t0 = {}, 0, time.time()
     timing, t_prev = {"data": 0.0, "text": 0.0, "model": 0.0}, time.time()  # seconds, summed over steps
+    contrastive = {name: [0.0, 0] for name in args.datasets}  # per dataset: sum, number of batches
     n_steps = min(len(loader), args.max_steps) if args.max_steps else len(loader)
     for step, batch in enumerate(loader):
         if step >= n_steps:
             break
         t_batch = time.time()
-        batch = to_device(batch, text_features, args.device)
+        batch = to_device(batch, model, text_features, args.device)
         t_text = time.time()
         losses = model.compute_loss(batch)
         optimizer.zero_grad(set_to_none=True)
@@ -209,6 +222,8 @@ def train_epoch(model, loader, optimizer, text_features, args, epoch, global_ste
         for k, v in losses.items():
             sums[k] = sums.get(k, 0.0) + v.item()  # .item() waits for the GPU: step time is complete
         count += 1
+        contrastive[batch["dataset"]][0] += losses["contrastive"].item()
+        contrastive[batch["dataset"]][1] += 1
         timing["data"] += t_batch - t_prev
         timing["text"] += t_text - t_batch
         t_prev = time.time()
@@ -217,9 +232,12 @@ def train_epoch(model, loader, optimizer, text_features, args, epoch, global_ste
             speed = (step + 1) / (time.time() - t0)
             print(f"epoch {epoch} step {step + 1}/{n_steps} | "
                   + " ".join(f"{k} {sums[k] / count:.4f}" for k in sorted(sums))
+                  + " | contrastive " + " ".join(f"{n} {c[0] / max(c[1], 1):.4f}" for n, c in contrastive.items())
                   + f" | {speed:.1f} it/s, epoch ETA {(n_steps - step - 1) / speed / 60:.0f} min | ms per step: "
                   + ", ".join(f"{k} {1000 * v / count:.0f}" for k, v in timing.items()), flush=True)
-    return {f"train_{k}": v / count for k, v in sums.items()}, global_step
+    out = {f"train_{k}": v / count for k, v in sums.items()}
+    out.update({f"train_contrastive_{n}": c[0] / c[1] if c[1] else float("nan") for n, c in contrastive.items()})
+    return out, global_step
 
 
 @torch.no_grad()
@@ -228,7 +246,8 @@ def validate(model, loader, text_features, args):
     model.eval()
     sums, count, t_latents, m_latents, sent_embs = {}, 0, [], [], []
     for batch in loader:
-        batch = to_device(batch, text_features, args.device)
+        batch = to_device(batch, model, text_features, args.device)
+        source = DATASETS[batch["dataset"]]
         losses, t_lat, m_lat = model.compute_loss(batch, return_all=True)
         for k, v in losses.items():
             sums[k] = sums.get(k, 0.0) + v.item()
@@ -237,8 +256,9 @@ def validate(model, loader, text_features, args):
         m_latents.append(m_lat)
         sent_embs.append(batch["sent_emb"])
     sim_matrix = get_sim_matrix(torch.cat(t_latents), torch.cat(m_latents)).cpu().numpy()
-    metrics = all_contrastive_metrics(sim_matrix, emb=torch.cat(sent_embs).cpu().numpy(),
-                                      threshold=model.threshold_selfsim_metrics)
+    threshold = source.threshold_selfsim_metrics  # None: only the exact text counts as correct
+    emb = torch.cat(sent_embs).cpu().numpy() if threshold is not None else None
+    metrics = all_contrastive_metrics(sim_matrix, emb=emb, threshold=threshold)
     out = {f"loss_{k}": v / count for k, v in sums.items()}
     out.update({k: v for k, v in metrics.items() if not k.endswith("/len")})
     return out
@@ -260,7 +280,7 @@ def evaluate_gt(model, dataset, text_features, batch_size, device):
     unique_texts = np.unique(texts)
     text_latents = []
     for begin in range(0, len(unique_texts), batch_size):
-        text_x_dict, _ = text_features([str(t) for t in unique_texts[begin:begin + batch_size]])
+        text_x_dict, _ = text_features([str(t) for t in unique_texts[begin:begin + batch_size]], sentences=False)
         text_latents.append(model.encode(text_x_dict, modality="text", sample_mean=True))
     gt, txt = torch.cat(motion_latents), torch.cat(text_latents)
 
@@ -296,7 +316,7 @@ def append_csv(path, row):
 def run_test(model, args, stats, text_features):
     results = {}
     for name in args.datasets:
-        for split in {"bobsl3dt": Bobsl198D, "handx": HandX198D}[name].eval_splits:
+        for split in DATASETS[name].eval_splits:
             dataset = make_dataset(name, split, args)
             dataset.set_stats(stats)
             metrics = evaluate_gt(model, dataset, text_features, args.batch_size, args.device)
@@ -342,6 +362,8 @@ def main():
             "min_seconds": args.min_seconds, "max_seconds": args.max_seconds,
             "text_to_token_emb": {"modelname": args.token_model},
             "text_to_sent_emb": {"modelname": args.sent_model},
+            "threshold_selfsim": {n: DATASETS[n].threshold_selfsim for n in args.datasets},
+            "threshold_selfsim_metrics": {n: DATASETS[n].threshold_selfsim_metrics for n in args.datasets},
         },
         "train": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }

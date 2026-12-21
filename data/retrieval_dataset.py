@@ -89,12 +89,15 @@ class _Normalized(Dataset):
     def _sample(self, x, text, keyid):
         x = torch.as_tensor(np.asarray(x), dtype=torch.float32)
         x = (x - self.mean) / (self.std + EPS)
-        return {"motion_x_dict": {"x": x, "length": len(x)}, "text": text, "keyid": keyid}
+        return {"motion_x_dict": {"x": x, "length": len(x)}, "text": text, "keyid": keyid, "dataset": self.name}
 
 
 class Bobsl198D(_Normalized):
     name = "bobsl3dt"
     eval_splits = ["test_seen", "test_unseen"]  # splits evaluated by tmr_train.py --eval-test
+    # TMR's filtering of wrong negatives (models/thmr/losses.py, metrics.py), THMR's values:
+    threshold_selfsim = 0.80  # training: a negative whose text has MPNet cosine > 2 * 0.80 - 1 = 0.6 is removed
+    threshold_selfsim_metrics = 0.95  # val R@k: texts with MPNet cosine >= 0.95 count as correct
 
     def __init__(self, split, root=DEFAULT_ROOT, data_dir=DEFAULT_OUT, min_seconds=0.0, max_seconds=3.0,
                  keyids=None, stats=None):
@@ -157,6 +160,12 @@ class Bobsl198D(_Normalized):
 class HandX198D(_Normalized):
     name = "handx"
     eval_splits = ["val", "test"]  # val (held-out train clips): reference for the test
+    # No filtering of wrong negatives: the HandX texts follow one long template ("Left hand: ...
+    # Right hand: ... Interaction: ..."), so any two clips have MPNet cosine 0.86-0.94
+    # (data/check_text_similarity.py). With THMR's thresholds every negative would be removed
+    # (contrastive loss = 0, nothing learned) and ~4% of the val texts would count as correct.
+    threshold_selfsim = None
+    threshold_selfsim_metrics = None  # val R@k on the exact text, as in the test
 
     def __init__(self, split, root=DEFAULT_HANDX, val_size=2048, seed=1234, stats=None):
         self.split = split
@@ -210,8 +219,11 @@ class SingleSourceBatchSampler(Sampler):
 
 
 def collate_text_motion(batch):
-    # same output as TMR's collate_text_motion, texts kept as strings
+    # same output as TMR's collate_text_motion, texts kept as strings, + the batch's dataset
+    datasets = {b["dataset"] for b in batch}
+    assert len(datasets) == 1, f"batch mixes datasets {datasets}: use SingleSourceBatchSampler"
     return {
+        "dataset": datasets.pop(),
         "motion_x_dict": collate_x_dict([b["motion_x_dict"] for b in batch]),
         "text": [b["text"] for b in batch],
         "keyid": [b["keyid"] for b in batch],
