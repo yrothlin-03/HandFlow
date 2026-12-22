@@ -240,6 +240,15 @@ Port de `train.py` (Lightning + Hydra) en boucle PyTorch simple, même recette (
 - **c1** (job 1174303) : 9 223 batches par époque à 11,3 it/s (modèle 88 ms par pas, plus rapide que HandX), ≈ 14 min par époque, **≈ 69 h pour 300 époques**, donc 2 jobs de 36 h. **c3** : 9 869 batches, ≈ 15 min par époque, **≈ 75 h**, donc 3 jobs. Reprises enchaînées avec `sbatch --dependency=afterany:<job> … --resume` ; un job tué par la limite perd au plus l'époque en cours (`last.ckpt` à chaque époque).
 - **Disque** : un checkpoint (poids et état d'AdamW) pèse ≈ 0,3 Go, soit ≈ 4 Go par run (12 checkpoints d'époque et `last`).
 
+**Val de c1 à mi-parcours** (job 1174303, arrêté par la limite de 36 h à l'époque 156, normal ; suite : 1174687) :
+
+| Époque | 24 | 49 | 74 | 99 | 124 | 149 |
+|---|---|---|---|---|---|---|
+| Perte train | 0,0560 | 0,0548 | 0,0541 | 0,0537 | 0,0534 | 0,0532 |
+| Perte val | 0,0651 | 0,0642 | 0,0650 | 0,0645 | 0,0644 | 0,0643 |
+
+La val ne bouge plus depuis l'époque 49 (écarts de ± 0,0004, sans tendance), sans surapprentissage. Cela ne prouve pas que les mouvements générés ne progressent plus : pour décider d'arrêter c1 et c3 vers 150 époques, on compare les époques 74 et 149 avec le juge, sur la val BOBSL3DT, `--noise std`, guidances 2,5 / 5 / 10 / 15. **Règle fixée avant de voir les scores** : si le meilleur m2t R@1 et R@10 ne progressent pas de plus d'environ 1 point et que le FID est stable, on arrête à 150 ; sinon on va à 300. Si on arrête, comparer c3 à c2 à l'époque 149 aussi.
+
 ---
 
 ## 6. Évaluation
@@ -343,6 +352,7 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 - **Guidance** : 15 a été choisie par HandMDM pour BOBSL3DT. Pour HandX, on compare plusieurs valeurs **sur la val** (§7), puis un seul passage sur le test.
 - **Bruit du sampler** : `--noise variance` (HandMDM, défaut) ou `std` (taille correcte, voir §7, c2). Résultats rangés à part (`..._std`).
 - **Mesures de mouvement** (`data/motion_stats.py`) affichées à côté des scores : vitesses et écartement de départ, généré / réel. Le juge ne les voit pas.
+- **Plusieurs checkpoints** (`--ckpt epoch=074 epoch=149`) en un seul job, sur les mêmes clips et les mêmes seeds.
 - **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
 - 200 mouvements générés et réels sont gardés par run pour les visualisations, avec le rang que le juge donne au bon texte (1 = premier).
 
@@ -500,7 +510,7 @@ Chacun pointe dessus depuis son clone avec des liens symboliques (`datasets/Hand
 Les checkpoints sont dans `checkpoints/handmdm/` et `checkpoints/thmr/`.
 Environnement : `module load python/3.10.12 && source ~/.venvs/handflow/bin/activate`.
 Le Python du module cherche `libbz2.so.1.0`, absent des nœuds sous ce nom : un lien dans `~/.venvs/handflow/extra_lib` (ajouté au `LD_LIBRARY_PATH` par `activate`) corrige l'import de `clip`.
-Calcul : jamais sur `gpu-gw`. Petits tests sur la partition `CPU` (`srun -p CPU … --pty bash`, avec `--device cpu`). GPU sur la partition `3090` : les P100 (partition par défaut) ne sont pas supportées par notre PyTorch.
+Calcul : jamais sur `gpu-gw`. Petits tests sur la partition `CPU` (`srun -p CPU … --pty bash`, avec `--device cpu`). GPU sur la partition `3090` : notre PyTorch (CUDA 13.0) ne supporte plus les P100. Pour les **évaluations**, `jobs/setup_torch_p100.sh` installe à part la même version compilée pour CUDA 12.6 (sur scratch, l'environnement habituel n'est pas modifié) ; les jobs d'évaluation la prennent tout seuls sur une P100. Les entraînements restent sur 3090.
 
 ---
 
@@ -530,8 +540,9 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `data/generation_dataset.py` | `TextMotionDataset.load_keyid` (`src/data/text_motion.py`), `prepare/text_stats.py` | Copie + modif. | 198D via les datasets de l'évaluateur ; HandX en 3 tokens CLIP ; stats texte calculées au départ |
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
 | `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t`, `gt_FID_halves`, `speed`, `--noise std` et la val ; sans scores de fluidité ni rendu |
-| `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
+| `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs checkpoints, guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
 | `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
+| `jobs/setup_torch_p100.sh` | — | Écrit | installe PyTorch pour les P100, à côté de l'environnement habituel |
 | `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
 | `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |

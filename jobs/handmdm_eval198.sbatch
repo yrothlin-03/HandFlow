@@ -5,8 +5,11 @@
 #   sbatch jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c2 --dataset handx --split val --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance 1 2.5 5 10 15
 #   2. then the test, with that guidance only:
 #   sbatch jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c2 --dataset handx --split test --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance G
+#   3. two checkpoints compared on val, to choose the number of epochs (BOBSL3DT annotations need 48G):
+#   sbatch --mem=48G jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c1 --ckpt epoch=074 epoch=149 --dataset bobsl3dt --split val --judge-dir checkpoints/tmr198d/bobsl --noise std --guidance 2.5 5 10 15
 #   (--noise std: correct size of the sampling noise, see the header of handmdm_eval198.py)
 # One hour is enough, and a short job is easier to schedule.
+# On a P100 (slower, short queue): sbatch -p P100 --time=04:00:00 ..., after jobs/setup_torch_p100.sh
 #SBATCH -p 3090
 #SBATCH -N 1
 #SBATCH -n 1
@@ -35,6 +38,12 @@ echo "date: $(date)"
 echo "node: $(hostname)"
 echo "commit: $(git rev-parse --short HEAD) $(git status --porcelain | wc -l) uncommitted change(s)"
 echo "args: $*"
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+GPU=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader)
+echo "$GPU"
+if [[ "$GPU" == *P100* ]]; then  # not supported by our PyTorch: same version built for CUDA 12.6
+    export PYTHONPATH=/scratch/PERSO/tpalagi-24/torch_p100
+    [[ -d "$PYTHONPATH/torch" ]] || { echo "Run jobs/setup_torch_p100.sh first"; exit 1; }
+fi
+python -c "import torch; print('torch', torch.__version__, '| cuda available:', torch.cuda.is_available())"
 
 python handmdm_eval198.py "$@"

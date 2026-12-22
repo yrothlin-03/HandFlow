@@ -4,6 +4,7 @@
 # Corrected sampling noise (--noise std), official model: guidance chosen on val, then one pass on the test:
 #   sbatch --mem=48G jobs/handmdm_eval.sbatch --dataset bobsl3dt --split val --noise variance std --guidance 1 2.5 5 10 15 20
 #   sbatch jobs/handmdm_eval.sbatch --split test_seen --noise std --guidance G --seed 1234 1235 1236 1237 1238
+# On a P100 (slower, short queue): sbatch -p P100 --time=04:00:00 ..., after jobs/setup_torch_p100.sh
 #SBATCH -p 3090
 #SBATCH -N 1
 #SBATCH -n 1
@@ -32,7 +33,12 @@ echo "date: $(date)"
 echo "node: $(hostname)"
 echo "commit: $(git rev-parse --short HEAD) $(git status --porcelain | wc -l) uncommitted change(s)"
 echo "args: $*"
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+GPU=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader)
+echo "$GPU"
+if [[ "$GPU" == *P100* ]]; then  # not supported by our PyTorch: same version built for CUDA 12.6
+    export PYTHONPATH=/scratch/PERSO/tpalagi-24/torch_p100
+    [[ -d "$PYTHONPATH/torch" ]] || { echo "Run jobs/setup_torch_p100.sh first"; exit 1; }
+fi
 python -c "import torch; print('torch', torch.__version__, '| cuda available:', torch.cuda.is_available())"
 
 python handmdm_eval.py "$@"
