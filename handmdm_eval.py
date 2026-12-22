@@ -11,10 +11,20 @@
 #   - Added to the saved metrics: m2t R@k of the ground-truth motions (upper bound of the
 #     evaluator) and the FID between two halves of the ground truth (noise floor of FID).
 #     The original computed both but only printed the first and discarded the second.
+#   - --noise std: HandMDM's sampler adds noise of size posterior_variance where DDPM needs its square
+#     root (docs/axis1.md §5.2 and §7). The default ("variance") is the paper's; "std" is the correct
+#     size. Sampling only, no retraining. Results go to a separate folder (..._std).
+#   - --split val (with --dataset bobsl3dt): a fixed random subset of --val-size clips of 0-3 s (the
+#     durations HandMDM is trained on), to choose the guidance without looking at the test. Its
+#     generated motions are not cached (disk space).
+#   - --noise, --guidance and --seed accept several values, evaluated one after the other.
+#   - Printed and saved: "speed", how much the generated motions move compared with the real ones,
+#     which THMR's scores do not show (motion_speed).
 #   - Not ported: smoothness / jerk scores (need the SMPL-X body model, not part of R@k/FID)
 #     and the SMPL-X renderings. They will come with the visualization step.
 
 import argparse
+import functools
 import json
 import pickle
 import random
@@ -24,7 +34,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from data.bobsl3dt_loader import BOBSL3DT, collate_tensor_with_padding, collate_text_motion, length_to_mask
+from data.bobsl3dt_loader import BOBSL3DT, collate_tensor_with_padding, collate_text_motion, length_to_mask, read_split
 from handmdm_inference import DEFAULT_RUN_DIR, build_diffusion, set_seed
 from models.thmr import (
     TextToEmb,
@@ -53,8 +63,11 @@ def parse_args():
     parser.add_argument("--dataset", default="bobsl3dt_test_manually_cleaned_phon_ms")
     parser.add_argument("--split", default="test_unseen")
     parser.add_argument("--data-root", type=Path, default=PROJECT_ROOT / "datasets" / "HandMDM")
-    parser.add_argument("--guidance", type=float, default=15.0)
-    parser.add_argument("--seed", type=int, default=None, help="default: seed of the HandMDM run (1234)")
+    parser.add_argument("--val-size", type=int, default=2048, help="number of clips, with --split val")
+    parser.add_argument("--noise", nargs="+", choices=["variance", "std"], default=["variance"],
+                        help="sampling noise (see header)")
+    parser.add_argument("--guidance", type=float, nargs="+", default=[15.0])
+    parser.add_argument("--seed", type=int, nargs="+", default=None, help="default: seed of the HandMDM run (1234)")
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--fixed-length", type=int, default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -65,6 +78,24 @@ def chunks(n_items, batch_size):
     # same split as np.array_split(items, ceil(n / batch_size)) in the original
     nsplit = int(np.ceil(n_items / batch_size))
     return np.array_split(np.arange(n_items), nsplit)
+
+
+def val_subset(dataset, size, seed, max_seconds=3.0):
+    """Fixed random val clips, within the durations HandMDM is trained on. dataset: split "all";
+    val.txt is missing from the release, val = all - train (as in data/convert_bobsl3dt.py)."""
+    train = set(read_split(dataset.annotations_dir, "train"))
+    first = {k: dataset.annotations[k]["annotations"][0] for k in dataset.keyids if k not in train}  # text used at test time
+    keyids = [k for k, a in first.items() if a["end"] - a["start"] <= max_seconds]
+    rng = np.random.default_rng(seed)
+    return sorted(rng.choice(keyids, size=min(size, len(keyids)), replace=False).tolist())
+
+
+def motion_speed(generated, real):
+    """Mean frame-to-frame change of each feature, generated / real; median over the features.
+    1 = moves as much as the real motions, near 0 = frozen."""
+    gen, gt = (np.concatenate([np.abs(np.diff(np.asarray(x), axis=0)) for x in motions]).mean(0)
+               for motions in (generated, real))
+    return round(float(np.median(gen[gt > 0] / gt[gt > 0])), 3)
 
 
 @torch.inference_mode()
@@ -134,6 +165,7 @@ def compute_features(diffusion, thmr, text_model, dataset, guidance, batch_size,
         "gt_latents": torch.cat(gt_latents),
         "gen_latents": torch.cat(gen_latents),
         "text_latents": torch.cat(text_latents),
+        "speed": motion_speed(generated_motions, [elt["x"] for elt in all_data]),
     }
 
 
@@ -183,30 +215,48 @@ def main():
     # THMR + its text model
     thmr, thmr_cfg, thmr_epoch = load_thmr(args.thmr_dir, args.thmr_ckpt, device=device)
     text_model = TextToEmb(thmr_cfg["data"]["text_to_token_emb"]["modelname"], device=device)
+    text_model = functools.lru_cache(maxsize=None)(text_model)  # the texts are the same for every run
 
-    seed = args.seed if args.seed is not None else run_cfg.get("seed", 1234)
-    set_seed(seed)
+    seeds = args.seed if args.seed is not None else [run_cfg.get("seed", 1234)]
+    is_val = args.split == "val"
+    dataset = BOBSL3DT(args.dataset, "all" if is_val else args.split, root=args.data_root, device=device)
+    if is_val:
+        dataset.keyids = val_subset(dataset, args.val_size, run_cfg.get("seed", 1234))
+    print(f"{len(dataset)} samples in {args.dataset}/{args.split} | noise {args.noise} | "
+          f"guidance {args.guidance} | seed {seeds}", flush=True)
 
-    dataset = BOBSL3DT(args.dataset, args.split, root=args.data_root, device=device)
-    print(f"{len(dataset)} samples in {args.dataset}/{args.split} | guidance {args.guidance} | seed {seed}")
+    noise_size = {"variance": diffusion.posterior_variance, "std": diffusion.posterior_variance.sqrt()}
+    runs = {}
+    for noise in args.noise:
+        diffusion.posterior_variance = noise_size[noise]  # only used as the size of the sampling noise
+        for guidance in args.guidance:
+            suffix = "_std" if noise == "std" else ""
+            out_dir = (args.run_dir / "metrics" / args.dataset / args.split
+                       / f"guidance{guidance}_epoch{epoch}{suffix}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for seed in seeds:
+                set_seed(seed)
+                result = compute_features(diffusion, thmr, text_model, dataset, guidance, args.batch_size,
+                                          inference_path=None if is_val else out_dir / f"inference_{seed}.pickle",
+                                          fixed_length=args.fixed_length)
+                metrics = compute_metrics(result)
+                metrics["speed"] = result["speed"]
+                row = table_row(metrics)
+                save_metric(out_dir / f"metrics_thmr_epoch{thmr_epoch}_seed{seed}.yaml", metrics, metric_str=row)
+                if not runs:
+                    print(f"GT motions -> texts: {[metrics[f'gt_m2t/{r}'] for r in RANKS]} | "
+                          f"GT halves FID: {metrics['gt_FID_halves']}")
+                    print("noise guidance seed | m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID | speed (1 = real)")
+                print(f"{noise:>8} {guidance:>5} {seed} | {row} | {metrics['speed']:.2f}", flush=True)
+                runs.setdefault((noise, guidance), []).append(metrics)
 
-    out_dir = args.run_dir / "metrics" / args.dataset / args.split / f"guidance{args.guidance}_epoch{epoch}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    result = compute_features(diffusion, thmr, text_model, dataset, args.guidance, args.batch_size,
-                              inference_path=out_dir / f"inference_{seed}.pickle",
-                              fixed_length=args.fixed_length)
-    metrics = compute_metrics(result)
-
-    row = table_row(metrics)
-    print({k: metrics[k] for k in [f"m2m/{r}" for r in RANKS] + [f"m2t/{r}" for r in RANKS] + ["FID"]})
-    print(f"GT motions -> texts: {[metrics[f'gt_m2t/{r}'] for r in RANKS]} | GT halves FID: {metrics['gt_FID_halves']}")
-    print("m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID")
-    print(row)
-
-    path = out_dir / f"metrics_thmr_epoch{thmr_epoch}_seed{seed}.yaml"
-    save_metric(path, metrics, metric_str=row)
-    print(f"Saved metrics to {path}")
+    if len(seeds) > 1:
+        print("mean ± std over the seeds")
+        for (noise, guidance), values in runs.items():
+            print(f"{noise:>8} {guidance:>5} | " + " ".join(
+                f"{k} {np.mean([v[k] for v in values]):.2f}±{np.std([v[k] for v in values]):.2f}"
+                for k in ["m2m/R01", "m2m/R03", "m2m/R10", "m2t/R01", "m2t/R03", "m2t/R10", "FID"]))
+    print(f"Saved in {args.run_dir / 'metrics' / args.dataset / args.split}")
 
 
 if __name__ == "__main__":

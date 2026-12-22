@@ -30,13 +30,15 @@ parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR)
 parser.add_argument("--dataset", default="bobsl3dt_test_manually_cleaned_phon_ms")
 parser.add_argument("--split", default="test_unseen")
 parser.add_argument("--guidance", type=float, default=15.0)
+parser.add_argument("--noise", choices=["variance", "std"], default="variance", help="see handmdm_eval.py")
 args = parser.parse_args()
 
 folder = args.run_dir / "metrics" / args.dataset / args.split
 files = sorted(folder.glob(f"guidance{args.guidance}_epoch*/metrics_thmr_epoch*_seed*.yaml"))
+files = [f for f in files if f.parent.name.endswith("_std") == (args.noise == "std")]
 assert files, f"no metrics file in {folder}"
 runs = {f.stem.split("_seed")[-1]: read_metrics(f) for f in files}
-print(f"{args.dataset}/{args.split} | guidance {args.guidance} | {len(runs)} seeds: {', '.join(runs)}\n")
+print(f"{args.dataset}/{args.split} | noise {args.noise} | guidance {args.guidance} | {len(runs)} seeds: {', '.join(runs)}\n")
 
 paper = PAPER.get(args.split, {})
 print(f"{'metric':<15}{'ours (mean ± std)':<22}{'paper':<15}per seed")

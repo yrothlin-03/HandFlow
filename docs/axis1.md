@@ -278,6 +278,12 @@ Ne **jamais** évaluer un dataset avec un modèle de retrieval entraîné sur l'
    - **Références de l'évaluateur** (ajoutées dans notre script) : `gt_m2t` = R@k des mouvements *réels* vers leurs textes (le meilleur score qu'on puisse espérer), et `gt_FID_halves` = FID entre deux moitiés des mouvements réels (le plancher du FID).
    - `eval.py` calcule aussi des scores de fluidité (accélération, jerk via SMPL-X), qui ne sont pas indispensables pour R@k et FID.
 
+**Options ajoutées** (sans elles, mouvements et scores identiques au bit près à avant, vérifié en local) :
+- `--noise std` : bruit du sampler corrigé (§7, c2), résultats dans `..._std` ;
+- `--dataset bobsl3dt --split val` : 2 048 clips de val de 0 à 3 s, tirés une fois pour toutes (val = all − train, car `val.txt` manque dans les données officielles), pour choisir la guidance sans regarder le test ;
+- plusieurs bruits, guidances et seeds en un seul job ;
+- `speed` : à quel point les mouvements générés bougent par rapport aux vrais (variation moyenne d'une frame à l'autre, médiane sur les 274 dimensions ; 1 = comme les vrais, 0 = figé).
+
 ### 6.5 Protocole retenu
 
 | Usage | Évaluateur |
@@ -313,17 +319,28 @@ Depuis : textes BOBSL3DT encodés une fois et gardés sur GPU, comme les embeddi
 
 - La val plafonne vers l'époque 55. Lancé avec `--save-every 25`, le juge n'a gardé que les époques 24, 49, 74 et 99. **On prend `epoch=74`**, le meilleur R@1 m2t de val parmi elles (49 : 65,8 ; 99 : 64,3). C'est 1,4 point sous la meilleure époque vue (59), pour une incertitude d'environ 1 point sur 2 048 clips : pas de quoi réentraîner.
 - Le test paraît plus bas que la val, mais il compte 4,7 fois plus de textes à départager : les deux ne se comparent pas directement.
-- Le m2t du test est la **référence haute** pour les mouvements générés sur HandX ; à recalculer avec `epoch=74` (`handmdm_eval198.py` le fait). FID entre deux moitiés du test réel : 0,006 (plancher).
+- Le m2t du test est la **référence haute** pour les mouvements générés sur HandX  : **47,5 / 67,1 / 83,0** (R@1 / R@3 / R@10) avec `epoch=74`, un peu mieux que `last`. FID entre deux moitiés du test réel : 0,006 (plancher).
 
 Point important pour BOBSL3DT : beaucoup de keyids partagent le même texte. Dans un batch, ce sont de faux négatifs, et c'est le filtrage MPNet qui les retire de la perte contrastive.
 
+**Juge BOBSL3DT entraîné** (job 1174233, 20 époques, 17 h 13, terminé sans erreur le 22/12). Vrais mouvements → textes (m2t), `last` (époque 19), chaque texte compté une fois :
+
+| Test | Exemples | Notre juge (198D, mains) R@1 / R@10 | THMR du papier (274D, corps + visage) | FID entre moitiés |
+|---|---|---|---|---|
+| `test_seen` | 722 | 19,5 / 56,9 | 24,9 / 63,2 | 0,10 |
+| `test_unseen` | 87 | 21,8 / 67,8 | 34,5 / 79,3 | 0,60 |
+
+- Un peu sous THMR, comme attendu : il ne voit que les mains, et s'entraîne moins (1 GPU, 20 époques). **Retenu, avec `last`** : la perte de val ne bouge plus (0,252 / 0,250 / 0,252 aux époques 15–17).
+- La val BOBSL3DT ne sert pas à choisir l'époque : ses textes répétés (faux négatifs comptés justes au-dessus de 0,95 seulement) font sauter le R@1 t2m (34 → 41 → 25) et abaissent le m2t.
+- `test_unseen` : 87 clips, donc FID entre moitiés élevé (0,60) et ±5 points de R@1. Pour comparer c1 et c3, **`test_seen` d'abord** ; `test_unseen` reste celui du Table 2.
+
 ### 6.6 Évaluer nos modèles 198D (`handmdm_eval198.py`)
 
-Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à partir de son premier texte et de la longueur du vrai mouvement, puis m2m, m2t et FID avec le code déjà porté (`compute_metrics`). `handmdm_eval.py` (Table 2, 274D) n'est pas modifié. Ce qui change :
+Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à partir de son premier texte et de la longueur du vrai mouvement, puis m2m, m2t et FID avec le code déjà porté (`compute_metrics`). `handmdm_eval.py` (Table 2, 274D) reste à part. Ce qui change :
 - **Deux lectures du même exemple** : le générateur reçoit ses tokens CLIP (HandX : gauche, droite, interaction), le juge lit le texte fusionné de la même paraphrase.
 - **Normalisation du juge** avec ses propres statistiques, et non celles du générateur (différentes entre c1, c2 et c3).
 - **`""` complété à 3 tokens** pour un modèle entraîné sur HandX seul. À l'entraînement, un texte supprimé est complété comme le reste de son batch, et ces positions décalent celles des frames. Avec le token seul de `eval.py`, la sortie sans texte serait fausse (écart max 1,3 pour un écart-type de 1,03, contre 0 avec la complétion), et la guidance multiplierait l'erreur par 14.
-- **Guidance** : 15 a été choisie par HandMDM pour BOBSL3DT. Pour HandX, on compare 1 / 2,5 / 5 / 10 / 15 **sur la val**, puis un seul passage sur le test.
+- **Guidance** : 15 a été choisie par HandMDM pour BOBSL3DT. Pour HandX, on compare plusieurs valeurs **sur la val** (§7), puis un seul passage sur le test.
 - **Bruit du sampler** : `--noise variance` (HandMDM, défaut) ou `std` (taille correcte, voir §7, c2). Résultats rangés à part (`..._std`).
 - **Mesures de mouvement** (`data/motion_stats.py`) affichées à côté des scores : vitesses et écartement de départ, généré / réel. Le juge ne les voit pas.
 - **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
@@ -377,19 +394,21 @@ FID identique ; R@1 et R@3 environ 1.5 écart-type au-dessus, soit 3 à 4 exempl
 
 Lecture : les générations sont presque aussi bien reconnues par THMR que les vrais mouvements (m2t R@10 = 75.9 contre 79.3). Le FID génération/réel est sous le FID réel/réel entre deux moitiés : avec 87 exemples, le FID est très bruité. À comparer au Table 2 du papier. `32.npy` manquait : les textes ont été encodés à la volée avec CLIP ViT-B/32, le même modèle que les auteurs, donc l'écart attendu est de l'ordre de l'arrondi.
 
-**Résultat (c2) sur la val HandX : choix de la guidance** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
+**(a bis) HandMDM officiel avec le bruit corrigé** (à lancer) : la correction qui aide c2 (plus bas) aide-t-elle aussi le modèle du papier, sans réentraînement ? Protocole : sur la val BOBSL3DT, mêmes guidances (1 à 20) pour les deux bruits ; puis un seul passage sur `test_seen` et `test_unseen`, 5 seeds, avec la meilleure guidance de chaque bruit. Choisir la guidance des **deux** côtés évite d'attribuer au bruit un gain dû à la guidance (15 est le réglage du papier).
+
+**Résultat (c2) sur la val HandX, bruit d'origine de HandMDM** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
 
 | Guidance | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@10 | FID |
 |---|---|---|---|---|---|---|
 | 1 | 1,9 | 4,2 | 9,7 | 1,2 | 8,1 | 0,75 |
 | 2,5 | 12,1 | 22,1 | 37,7 | 6,9 | 25,8 | 0,33 |
 | 5 | 19,4 | 34,3 | 52,9 | 10,4 | 34,4 | 0,20 |
-| **10 (retenue)** | **21,4** | **36,2** | **56,0** | **10,9** | **34,9** | **0,16** |
+| **10 (meilleure)** | **21,4** | **36,2** | **56,0** | **10,9** | **34,9** | **0,16** |
 | 15 (HandMDM) | 17,0 | 31,4 | 50,6 | 7,6 | 30,4 | 0,18 |
 | vrais mouvements | 67,5 | 83,2 | 94,4 | | | 0,026 (deux moitiés) |
 | hasard | 0,05 | | 0,49 | 0,05 | 0,49 | |
 
-- **Guidance 10 pour c2 sur HandX** : meilleure en m2t et en FID, à égalité avec 5 en m2m. L'écart avec 5 est modeste (2 points de R@1, incertitude d'environ 1 point par score), celui avec 15 est net.
+- **Guidance 10 avec ce bruit** (5 avec le bruit corrigé, plus bas) : meilleure en m2t et en FID, à égalité avec 5 en m2m. L'écart avec 5 est modeste (2 points de R@1, incertitude d'environ 1 point par score), celui avec 15 est net.
 - c2 atteint 32 % du R@1 des vrais mouvements et 59 % de leur R@10.
 - Même protocole pour c1 et c3 : guidance choisie sur la val de chaque dataset, puis test.
 - Le FID est le plus mauvais à guidance 1 : voir le bruit du sampler ci-dessous.
@@ -405,9 +424,44 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 
 - **Mains trop écartées au départ dans un quart des clips à guidance 10**, contre 5 % pour les vrais. C'est lié à la guidance (3 % à guidance 1), et repasser à 5 n'y change presque rien.
 - **À guidance 1, les mains sont presque figées**, alors qu'un modèle de diffusion bien échantillonné devrait y retrouver les vitesses réelles. Aucune guidance ne convient : quand les doigts se rapprochent du réel, les poignets partent beaucoup trop loin (visible sur les GIFs, parfois dès la frame 1).
-- **Cause probable : le bruit du sampler de HandMDM** (§5.2). À chaque pas, il ajoute un bruit de taille *variance* au lieu de sa racine (ex. pas 50 : 0,031 au lieu de 0,175). Vérifié sur un cas dont la réponse est connue (données gaussiennes, débruiteur optimal) : le sampler d'origine ne restitue que 6 à 21 % de l'écart-type réel, avec la racine 87 à 98 %. Trop peu de bruit ramène vers le mouvement moyen, et une guidance forte compense en exagérant.
+- **Cause principale : le bruit du sampler de HandMDM** (§5.2 ; confirmé sur c2, tableau suivant). À chaque pas, il ajoute un bruit de taille *variance* au lieu de sa racine (ex. pas 50 : 0,031 au lieu de 0,175). Vérifié sur un cas dont la réponse est connue (données gaussiennes, débruiteur optimal) : le sampler d'origine ne restitue que 6 à 21 % de l'écart-type réel, avec la racine 87 à 98 %. Trop peu de bruit ramène vers le mouvement moyen, et une guidance forte compense en exagérant.
 - **Pourquoi les poignets surtout** (hypothèse) : HandMDM ne prédit que des rotations (§3), renormalisées au décodage ; nos 198D ajoutent des positions en mètres, que rien ne borne.
-- **À tester sur c2** : `--noise std` (racine de la variance), au moment de générer seulement, sans réentraîner. Par défaut, le script garde le bruit de HandMDM. Guidance à rechoisir sur la val.
+
+**Bruit corrigé (`--noise std`) sur c2** — 22/12, job 1175821, mêmes clips, même juge, même seed, sans réentraîner. Les quatre dernières colonnes portent sur 200 clips (généré / réel, sauf la dernière) :
+
+| Guidance | m2t R@1 | m2t R@10 | m2m R@1 | FID | Vitesse poignets | Vitesse doigts | Écart frame 1 | Départ à plus de 42 cm |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 5,2 | 22,2 | 3,1 | 0,16 | 0,67 | 0,46 | 0,97 | 6 % |
+| 2 | 16,0 | 46,0 | 8,5 | 0,12 | 0,84 | 0,49 | 1,03 | 10 % |
+| 3 | 21,3 | 55,1 | 10,8 | 0,12 | 1,04 | 0,52 | 1,09 | 16 % |
+| **5 (retenue)** | **25,0** | **61,2** | **12,0** | **0,13** | 1,44 | 0,58 | 1,15 | 15 % |
+| 7,5 | 24,7 | 62,3 | 11,9 | 0,14 | 1,94 | 0,68 | 1,20 | 19 % |
+| 10 | 24,5 | 60,3 | 11,5 | 0,15 | 2,55 | 0,78 | 1,21 | 20 % |
+| *bruit HandMDM, guidance 10* | *21,4* | *56,0* | *10,9* | *0,16* | *3,00* | *0,57* | *1,29* | *26 %* |
+
+- **La correction améliore c2** : à la meilleure guidance de chaque version, +3,6 points de R@1 et +5,2 de R@10 en m2t, FID 0,16 → 0,13, et des poignets bien moins exagérés (3,00 → 1,44). À guidance 1, le FID passe de 0,75 à 0,16 : le manque de bruit expliquait bien l'essentiel du figement.
+- **Guidance 5 retenue** : 5, 7,5 et 10 sont à égalité pour le juge (écarts d'environ 1 point, l'incertitude) ; on prend celle qui exagère le moins. À guidance 3, les poignets ont la bonne vitesse, mais le R@1 perd 3,7 points.
+- **Ce qui reste** : les doigts vont environ deux fois moins vite que les vrais, même à guidance 1 (0,46), et 15 % des clips démarrent encore trop écartés. Le bruit n'explique donc pas tout ; cause non identifiée (modèle trop lisse, ou tremblements dans les vraies données).
+- c2 atteint 37 % du R@1 des vrais mouvements et 65 % de leur R@10.
+- **Pour c1, c2 et c3 : `--noise std` partout**, guidance rechoisie sur la val de chaque dataset. Le Table 2 (a) garde le bruit d'origine ; HandMDM officiel avec bruit corrigé : (a bis).
+
+**Résultat (c2) sur le test HandX** (9 648 clips, juge époque 74, moyenne ± écart-type sur les seeds 1234–1236, guidance choisie sur la val) :
+
+| Bruit, guidance | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@10 | FID | Vitesse poignets / doigts | Départ trop écarté |
+|---|---|---|---|---|---|---|---|---|
+| HandMDM, 10 (job 1175744) | 10,28 ± 0,20 | 19,77 ± 0,39 | 33,48 ± 0,25 | 4,26 ± 0,13 | 17,59 ± 0,10 | 0,17 | 2,8 / 0,6 | 19 % |
+| **corrigé, 5** (job 1177100) | **12,52 ± 0,15** | **22,78 ± 0,12** | **37,64 ± 0,18** | **5,19 ± 0,11** | **20,82 ± 0,21** | **0,13** | 1,4 / 0,6 | 16 % |
+| vrais mouvements | 47,5 | 67,1 | 83,0 | | | 0,006 (deux moitiés) | 1 / 1 | 5 % |
+| hasard | 0,01 | | 0,10 | 0,01 | 0,10 | | | |
+
+- Scores plus bas que sur la val, en partie parce que le test a 4,7 fois plus de textes à départager : on compare les modèles entre eux sur le même test, jamais val contre test. Le FID, lui, ne bouge presque pas (0,16 → 0,17).
+- **La correction du bruit est confirmée sur le test** : +2,2 points de R@1 et +4,2 de R@10 en m2t, FID 0,17 → 0,13, pour un écart entre seeds d'environ 0,2 point. Chiffre retenu pour c2 : la ligne « corrigé ».
+
+**GIFs de c2 sur la val, avant / après** (12 clips au hasard, les mêmes ; `logs/gifs_c2`, `logs/gifs_c2_std`, regardés aux frames 1 et 31, et 60 pour les deux premiers) :
+- **Corrigés** : `00036311` (main gauche 50 cm trop haut dès la frame 1, maintenant à côté de l'autre) ; `00003004` (main gauche qui reculait de plusieurs dizaines de cm, maintenant en place).
+- **Échec restant** : `00045736`, mains à plus de 50 cm l'une de l'autre dès la frame 1 alors que les vraies se touchent presque, et la gauche s'éloigne encore.
+- **Autre défaut, avec les deux bruits** : mains qui se traversent (`00046245`, `00046077`). Rien dans la perte ne l'interdit, et le juge ne le mesure pas.
+- **Texte ambigu** : « far apart » décrit souvent des mains à 10–20 cm. Le texte ne fixe donc pas l'écart, et la guidance pourrait l'exagérer (hypothèse).
 
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
@@ -434,9 +488,9 @@ Lecture : les générations sont presque aussi bien reconnues par THMR que les v
 | 3 | Reproduction du Table 2 (a) : THMR + métriques porté dans `models/thmr/` + script `handmdm_eval.py` | 1, 2, checkpoint THMR | ✅ reproduit (5 seeds, §7) |
 | 4 | Conversion SMPL-X 274D → 198D + visualisation | fichiers du modèle SMPL-X | ✅ écrite et vérifiée (13 mm, §3) ; GIFs à regarder |
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
-| 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; juge BOBSL3DT (20 ép.) en cours, commun facultatif |
+| 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; **juge BOBSL3DT entraîné** (`last`, `test_seen` R@1 19,5 / R@10 56,9 ; THMR 24,9 / 63,2) ; commun facultatif |
 | 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | à faire |
-| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : c2 : tester le bruit corrigé sur la val (`--noise std`, §7), puis test ; choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
+| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
 Priorité donnée par Léore : faire **proprement les axes 1 et 2** avant l'axe 3.
@@ -475,7 +529,7 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `handmdm_train.py` | `train.py` + `configs/` ; `training_step`, `validation_step`, `configure_optimizers` de `src/model/gaussian.py` | Copie + modif. | boucle PyTorch simple ; 198D, BOBSL3DT et / ou HandX ; batches d'un seul dataset ; stats calculées au départ ; val par dataset à bruit fixe ; `--bobsl-train-size` (c4) |
 | `data/generation_dataset.py` | `TextMotionDataset.load_keyid` (`src/data/text_motion.py`), `prepare/text_stats.py` | Copie + modif. | 198D via les datasets de l'évaluateur ; HandX en 3 tokens CLIP ; stats texte calculées au départ |
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
-| `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t` et `gt_FID_halves` ; sans scores de fluidité ni rendu |
+| `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t`, `gt_FID_halves`, `speed`, `--noise std` et la val ; sans scores de fluidité ni rendu |
 | `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
 | `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
 | `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
