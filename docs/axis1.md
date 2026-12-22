@@ -404,7 +404,28 @@ FID identique ; R@1 et R@3 environ 1.5 écart-type au-dessus, soit 3 à 4 exempl
 
 Lecture : les générations sont presque aussi bien reconnues par THMR que les vrais mouvements (m2t R@10 = 75.9 contre 79.3). Le FID génération/réel est sous le FID réel/réel entre deux moitiés : avec 87 exemples, le FID est très bruité. À comparer au Table 2 du papier. `32.npy` manquait : les textes ont été encodés à la volée avec CLIP ViT-B/32, le même modèle que les auteurs, donc l'écart attendu est de l'ordre de l'arrondi.
 
-**(a bis) HandMDM officiel avec le bruit corrigé** (à lancer) : la correction qui aide c2 (plus bas) aide-t-elle aussi le modèle du papier, sans réentraînement ? Protocole : sur la val BOBSL3DT, mêmes guidances (1 à 20) pour les deux bruits ; puis un seul passage sur `test_seen` et `test_unseen`, 5 seeds, avec la meilleure guidance de chaque bruit. Choisir la guidance des **deux** côtés évite d'attribuer au bruit un gain dû à la guidance (15 est le réglage du papier).
+**(a bis) HandMDM officiel avec le bruit corrigé** (val faite, test à lancer) : la correction qui aide c2 (plus bas) aide-t-elle aussi le modèle du papier, sans réentraînement ? Protocole : sur la val BOBSL3DT, mêmes guidances (1 à 20) pour les deux bruits ; puis un seul passage sur `test_seen` et `test_unseen`, 5 seeds, avec la meilleure guidance de chaque bruit. Choisir la guidance des **deux** côtés évite d'attribuer au bruit un gain dû à la guidance (15 est le réglage du papier).
+
+Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
+
+| Bruit | Guidance | m2m R@1 | m2m R@3 | m2m R@10 | m2t R@1 | m2t R@10 | FID | `speed` |
+|---|---|---|---|---|---|---|---|---|
+| HandMDM | 1 | 15,9 | 27,2 | 44,2 | 17,9 | 45,5 | 0,52 | 0,04 |
+| HandMDM | 5 | 26,1 | 36,9 | 54,5 | 32,3 | 61,1 | 0,36 | 0,07 |
+| HandMDM | 10 | 27,3 | 39,8 | 54,9 | 33,5 | 62,8 | 0,32 | 0,12 |
+| **HandMDM** | **15** | **27,8** | **40,4** | **54,9** | **34,7** | **63,1** | **0,31** | **0,17** |
+| HandMDM | 20 | 27,2 | 41,3 | 54,9 | 35,3 | 62,6 | 0,31 | 0,22 |
+| corrigé | 1 | 16,2 | 26,7 | 41,9 | 15,0 | 43,2 | 0,29 | 0,34 |
+| corrigé | 5 | 27,0 | 42,3 | 62,0 | 33,0 | 63,1 | 0,24 | 0,37 |
+| corrigé | 10 | 29,3 | 44,0 | 63,2 | 35,1 | 63,6 | 0,24 | 0,44 |
+| **corrigé** | **15** | **29,8** | **43,9** | **62,8** | **35,7** | **63,6** | **0,25** | **0,51** |
+| corrigé | 20 | 29,0 | 43,6 | 62,3 | 36,3 | 62,7 | 0,26 | 0,57 |
+| vrais mouvements | | | | | 61,7 | 93,0 | 0,03 | 1 |
+
+- **Le modèle du papier génère des mouvements presque figés** : à sa guidance 15, ils bougent 6 fois moins que les vrais (0,17), et 25 fois moins à guidance 1. THMR ne le montre pas.
+- **La correction aide aussi ce modèle** : à guidance 15, mouvement 3 fois plus ample (0,51), FID 0,31 → 0,25, m2m R@10 +7,9 points ; m2m R@1 +2,0 et m2t R@1 +1,1, proches de l'incertitude (≈ 1 point).
+- **Guidance 15 pour les deux bruits** : 10, 15 et 20 sont à égalité avec le bruit corrigé, et 15 est le réglage du papier. Sur le test, seul le bruit change donc.
+- **Limite** : cette val (all − train) est notre reconstruction, les auteurs n'en ont pas publié. THMR y retrouve bien mieux les vrais mouvements (61,7) que sur `test_seen` (24,9) : lui et HandMDM ont probablement vu ces clips à l'entraînement (leur config pointe vers un autre dossier d'annotations). Suffisant pour choisir une guidance, pas pour annoncer un score. Nos modèles (c1, c3, juge) n'ont pas vu ces clips.
 
 **Résultat (c2) sur la val HandX, bruit d'origine de HandMDM** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
 
@@ -510,7 +531,7 @@ Chacun pointe dessus depuis son clone avec des liens symboliques (`datasets/Hand
 Les checkpoints sont dans `checkpoints/handmdm/` et `checkpoints/thmr/`.
 Environnement : `module load python/3.10.12 && source ~/.venvs/handflow/bin/activate`.
 Le Python du module cherche `libbz2.so.1.0`, absent des nœuds sous ce nom : un lien dans `~/.venvs/handflow/extra_lib` (ajouté au `LD_LIBRARY_PATH` par `activate`) corrige l'import de `clip`.
-Calcul : jamais sur `gpu-gw`. Petits tests sur la partition `CPU` (`srun -p CPU … --pty bash`, avec `--device cpu`). GPU sur la partition `3090` : notre PyTorch (CUDA 13.0) ne supporte plus les P100. Pour les **évaluations**, `jobs/setup_torch_p100.sh` installe à part la même version compilée pour CUDA 12.6 (sur scratch, l'environnement habituel n'est pas modifié) ; les jobs d'évaluation la prennent tout seuls sur une P100. Les entraînements restent sur 3090.
+Calcul : jamais sur `gpu-gw`. Petits tests sur la partition `CPU` (`srun -p CPU … --pty bash`, avec `--device cpu`). GPU sur la partition `3090` : notre PyTorch (CUDA 13.0) ne supporte plus les P100. Pour les **évaluations**, `jobs/setup_torch_p100.sh` installe à part la même version compilée pour CUDA 12.6 (sur scratch, l'environnement habituel n'est pas modifié) ; les jobs d'évaluation la prennent tout seuls sur une P100. Contrôle (c2, val HandX, bruit corrigé, guidance 5, job 1177374) : juge identique (référence 67,53 / 94,38), m2t 25,1 / 61,8 et FID 0,13 contre 25,0 / 61,2 et 0,13 sur 3090, soit un écart comme entre deux seeds ; génération 2,3 fois plus lente. Ne pas comparer finement un score P100 à un score 3090. Les entraînements restent sur 3090.
 
 ---
 
@@ -543,6 +564,7 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs checkpoints, guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
 | `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
 | `jobs/setup_torch_p100.sh` | — | Écrit | installe PyTorch pour les P100, à côté de l'environnement habituel |
+| `data/check_bobsl_overlap.py` | — | Écrit | fuite de données : clips de val / test BOBSL3DT déjà présents dans le train (même extrait, chevauchement) |
 | `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
 | `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |
@@ -568,6 +590,7 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 
 ## 10. Points ouverts
 
+- **Fuite de données BOBSL3DT, à vérifier** : `python -m data.check_bobsl_overlap` (partition CPU) compte les clips de val, `test_seen` et `test_unseen` qui recouvrent un clip du train. Deux keyids peuvent désigner le même extrait vidéo, donc comparer les keyids ne suffit pas.
 - Fréquence d'échantillonnage de HandX, et méthode exacte de son repère canonique.
 - Convention de signe des rotations dans `motion_feats_to_smpl.py`, et `flat_hand_mean` SMPL-X par rapport à MANO.
 - Longueur des textes HandX fusionnés par rapport à la limite CLIP de 77 tokens.
