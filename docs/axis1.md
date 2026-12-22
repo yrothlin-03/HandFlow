@@ -251,6 +251,23 @@ Port de `train.py` (Lightning + Hydra) en boucle PyTorch simple, même recette (
 
 La val ne bouge plus depuis l'époque 49 (écarts de ± 0,0004, sans tendance), sans surapprentissage. Cela ne prouve pas que les mouvements générés ne progressent plus : pour décider d'arrêter c1 et c3 vers 150 époques, on compare les époques 74 et 149 avec le juge, sur la val BOBSL3DT, `--noise std`, guidances 2,5 / 5 / 10 / 15. **Règle fixée avant de voir les scores** : si le meilleur m2t R@1 et R@10 ne progressent pas de plus d'environ 1 point et que le FID est stable, on arrête à 150 ; sinon on va à 300. Si on arrête, comparer c3 à c2 à l'époque 149 aussi.
 
+**Résultat** (job 1177397, P100, 4 095 clips, juge BOBSL, bruit corrigé, seed 1234) :
+
+| Époque | Guidance | m2m R@1 | m2m R@3 | m2m R@10 | m2t R@1 | m2t R@10 | FID | Vitesse poignets / doigts |
+|---|---|---|---|---|---|---|---|---|
+| 74 | 2,5 | 29,6 | 43,7 | 57,9 | 51,0 | 79,5 | 0,22 | 0,58 / 0,46 |
+| 74 | 5 | 32,3 | 47,8 | 60,8 | 58,1 | 81,9 | 0,25 | 0,67 / 0,49 |
+| 74 | 10 | 31,4 | 49,7 | 62,3 | **60,6** | 82,9 | 0,27 | 0,81 / 0,61 |
+| 74 | 15 | 29,2 | 49,8 | 63,1 | 59,1 | **83,0** | 0,29 | 0,94 / 0,70 |
+| 149 | 2,5 | 26,9 | 51,1 | 64,1 | 39,0 | 78,6 | 0,23 | 0,53 / 0,35 |
+| 149 | 5 | 25,6 | 52,0 | 64,9 | 49,2 | 81,9 | 0,23 | 0,59 / 0,37 |
+| 149 | 10 | 26,7 | 48,1 | 63,5 | **53,1** | 83,3 | 0,24 | 0,70 / 0,43 |
+| 149 | 15 | 28,2 | 46,1 | 63,7 | 52,1 | **84,3** | 0,26 | 0,80 / 0,48 |
+
+- **Règle appliquée : on continue c1 et c3 jusqu'à 300 époques.** Le meilleur m2t R@10 gagne 1,4 point (83,0 → 84,3), au-dessus du seuil d'environ 1 point, alors que l'arrêt demandait que R@1 **et** R@10 stagnent. Meilleur FID stable (0,22 → 0,23).
+- **Résultat serré et mitigé** : le meilleur m2t R@1 baisse (60,6 → 53,1), le m2m R@1 aussi (32,3 → 28,2), le m2m R@3 et R@10 montent d'environ 2 points. Un seul seed : +1,4 point dépasse à peine l'incertitude. Rien ne dit donc que 300 sera nettement meilleur que 150 ; on suit la règle fixée à l'avance, et c1, c2 et c3 seront comparés à la même époque que le papier (300).
+- **300 époques chez HandMDM est un plafond de configuration** (`max_epochs`), et leur code public s'entraîne sans validation : il ne montre pas que 300 soit nécessaire. Une époque de BOBSL3DT fait 9 223 pas, contre 646 pour HandX : c1 à 150 époques (1,4 M de pas) a déjà fait 7 fois plus de pas que c2 à 300 (0,19 M).
+
 ---
 
 ## 6. Évaluation
@@ -361,6 +378,8 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 
 **Regarder les mouvements** (`handmdm_visualize198.py`, partition CPU) : GIFs réel | généré côte à côte (`Mano3DPlot` de Yanic) avec le texte complet, sur des exemples au hasard, les mieux ou les moins bien classés par le juge (`--pick`). Affiche aussi, sur les 200 mouvements, la vitesse et l'accélération des poignets et des doigts, réel contre généré : vitesse trop basse = mains figées, accélération trop haute = tremblements ; et la distance entre les poignets à la première frame.
 
+**HandMDM officiel** (`handmdm_visualize.py`, partition CPU, rien n'est regénéré) : trois panneaux, réel | papier | bruit corrigé, à partir des mouvements déjà enregistrés par `handmdm_eval.py`, convertis en deux mains MANO (§3 : les bras et le visage ne sont pas montrés, forme de main moyenne). Réussites et échecs selon le rang THMR du bon texte **avec le bruit corrigé** (`--pick best worst`, un exemple par texte), plus des clips au hasard, le seul choix qui ne favorise aucune version. Ralenti 3 fois : un signe dure environ une demi-seconde. Affiche aussi vitesses et accélérations des poignets et des doigts sur tout le split.
+
 Vérifié en local sur données factices : `gt_m2t` et `gt_FID_halves` identiques à ceux de `tmr_train.py` ; mêmes mouvements que le code d'origine avec 1 token ; vrais mouvements donnés comme générés → m2m R@1 100, FID 0.
 
 ---
@@ -439,7 +458,7 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | unseen (87) | HandMDM | 20,92 ± 3,59 | 40,23 ± 1,26 | 60,00 ± 2,85 | 28,97 ± 3,80 | 55,17 ± 1,92 | 74,02 ± 1,17 | 0,40 | 0,15 |
 | unseen (87) | corrigé | 22,53 ± 1,17 | 40,69 ± 2,37 | 58,39 ± 0,86 | 28,97 ± 1,13 | 56,32 ± 1,63 | 76,78 ± 2,66 | 0,40 | **0,48** |
 
-- **Ce qui change nettement : le mouvement d'une frame à l'autre**, environ 3 fois plus grand (0,21 → 0,56 et 0,15 → 0,48), encore deux fois trop faible. `speed` est notre mesure, pas celle du papier. Elle compterait aussi un tremblement comme du mouvement : à exclure avec `acceleration` (ajoutée depuis, à relancer).
+- **Ce qui change nettement : le mouvement d'une frame à l'autre**, environ 3 fois plus grand (0,21 → 0,56 et 0,15 → 0,48), encore deux fois trop faible. `speed` est notre mesure, pas celle du papier. Elle compterait aussi un tremblement comme du mouvement : à exclure avec les accélérations affichées par `handmdm_visualize.py` (à lancer).
 - **Sur seen, léger gain** en m2t (+2,4 points de R@1) et en FID (0,16 → 0,14). **Pas de gain sur les métriques du Table 2** (m2m R@1 et R@3) : écarts de l'ordre de la variation entre seeds. Sur unseen, aucune différence mesurable (87 clips).
 - **Lecture** : ces métriques voient peu qu'un mouvement est figé. C'est l'intérêt de donner aussi une mesure de mouvement.
 - **m2t des générés au-dessus des vrais** (seen : 55,1 contre 24,9), avec THMR et sur le test nettoyé : ce n'est donc propre ni à notre juge, ni à notre val. Interprétation probable : le modèle génère le geste typique du texte, plus facile à reconnaître qu'un vrai signe pris dans une phrase. Un m2t au-dessus des vrais mouvements ne veut pas dire « meilleur que la réalité ».
@@ -539,7 +558,7 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
 | 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; **juge BOBSL3DT entraîné** (`last`, `test_seen` R@1 19,5 / R@10 56,9 ; THMR 24,9 / 63,2) ; commun facultatif |
 | 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | à faire |
-| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; c1 en cours (job 1174303, ≈ 69 h) ; c3 dans la file (≈ 75 h) ; à faire : **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; choisir les checkpoints (val, juges) ; c4 inutile tant que c1 et c3 tiennent dans le temps |
+| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; **c1 et c3 en cours jusqu'à 300 époques** (§5.6) ; **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; à faire : tester c1 et c3 ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
 Priorité donnée par Léore : faire **proprement les axes 1 et 2** avant l'axe 3.
@@ -580,10 +599,12 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
 | `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t`, `gt_FID_halves`, `speed`, `--noise std` et la val ; sans scores de fluidité ni rendu |
 | `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs checkpoints, guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
+| `handmdm_visualize.py` | `animate_panels` : `Mano3DPlot.animate_feature_comparison` (`data/3d_mano_plot.py`, Yanic) | Écrit, sauf `animate_panels` : copie + modif. (nombre de panneaux libre au lieu de 2) | GIFs du HandMDM officiel : réel / papier / bruit corrigé ; réutilise `compute_features`, `text_ranks`, `print_stats` et la conversion 274D → 198D |
 | `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
 | `jobs/setup_torch_p100.sh` | — | Écrit | installe PyTorch pour les P100, à côté de l'environnement habituel |
 | `data/check_bobsl_overlap.py` | — | Écrit | fuite de données : clips de val / test BOBSL3DT déjà présents dans le train (même extrait, chevauchement) |
 | `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
+| `jobs/handmdm_visualize.sbatch` | — | Écrit | GIFs du HandMDM officiel, partition CPU |
 | `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |
 | `data/check_bobsl3dt.py` | — | Écrit | vérifie qu'un split est complet : ids annotés, frames lues = attendues, fichiers présents |
