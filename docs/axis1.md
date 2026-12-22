@@ -53,6 +53,8 @@ On garde toujours **le même modèle** (HandMDM) et on ne fait varier que **les 
 - **Checkpoints officiels :** `mdm_bobsl3dt_phonology_hms` (celui du Table 2, utilisé partout) et `mdm_bobsl3dt_phonology` (autre variante de texte, gardé pour comparaison).
 - **Statistiques de normalisation :** fournies dans le repo HandMDM (`motion_stats/bobsl3dt`, `text_stats/bobsl3dt/clip`) et aussi enregistrées dans le checkpoint.
 
+- **Pas de fuite vers le test** (`data/check_bobsl_overlap.py`, 22/12) : aucun clip de `test_seen` ni de `test_unseen` ne vient d'un épisode du train (0 sur 35 et 0 sur 33 épisodes). La val (all − train, 131 562 clips) vient des mêmes épisodes que le train, sans extrait identique ; 276 clips (0,2 %) recouvrent un peu un clip du train, dont 42 à plus de 50 %. Négligeable, mais la val reste plus facile que le test (mêmes émissions) : elle sert à choisir, jamais à annoncer un score.
+
 ### 2.2 HandX (gestes bimanuels du quotidien)
 
 - **Origine :** des mouvements agrégés de plusieurs datasets de capture.
@@ -291,6 +293,7 @@ Ne **jamais** évaluer un dataset avec un modèle de retrieval entraîné sur l'
 - `--noise std` : bruit du sampler corrigé (§7, c2), résultats dans `..._std` ;
 - `--dataset bobsl3dt --split val` : 2 048 clips de val de 0 à 3 s, tirés une fois pour toutes (val = all − train, car `val.txt` manque dans les données officielles), pour choisir la guidance sans regarder le test ;
 - plusieurs bruits, guidances et seeds en un seul job ;
+- `acceleration` : même calcul sur les changements de vitesse ; nettement au-dessus de `speed`, les mouvements tremblent ;
 - `speed` : à quel point les mouvements générés bougent par rapport aux vrais (variation moyenne d'une frame à l'autre, médiane sur les 274 dimensions ; 1 = comme les vrais, 0 = figé).
 
 ### 6.5 Protocole retenu
@@ -404,7 +407,7 @@ FID identique ; R@1 et R@3 environ 1.5 écart-type au-dessus, soit 3 à 4 exempl
 
 Lecture : les générations sont presque aussi bien reconnues par THMR que les vrais mouvements (m2t R@10 = 75.9 contre 79.3). Le FID génération/réel est sous le FID réel/réel entre deux moitiés : avec 87 exemples, le FID est très bruité. À comparer au Table 2 du papier. `32.npy` manquait : les textes ont été encodés à la volée avec CLIP ViT-B/32, le même modèle que les auteurs, donc l'écart attendu est de l'ordre de l'arrondi.
 
-**(a bis) HandMDM officiel avec le bruit corrigé** (val faite, test à lancer) : la correction qui aide c2 (plus bas) aide-t-elle aussi le modèle du papier, sans réentraînement ? Protocole : sur la val BOBSL3DT, mêmes guidances (1 à 20) pour les deux bruits ; puis un seul passage sur `test_seen` et `test_unseen`, 5 seeds, avec la meilleure guidance de chaque bruit. Choisir la guidance des **deux** côtés évite d'attribuer au bruit un gain dû à la guidance (15 est le réglage du papier).
+**(a bis) HandMDM officiel avec le bruit corrigé** (val et test faits) : la correction qui aide c2 (plus bas) aide-t-elle aussi le modèle du papier, sans réentraînement ? Protocole : sur la val BOBSL3DT, mêmes guidances (1 à 20) pour les deux bruits ; puis un seul passage sur `test_seen` et `test_unseen`, 5 seeds, avec la meilleure guidance de chaque bruit. Choisir la guidance des **deux** côtés évite d'attribuer au bruit un gain dû à la guidance (15 est le réglage du papier).
 
 Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 
@@ -423,9 +426,23 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | vrais mouvements | | | | | 61,7 | 93,0 | 0,03 | 1 |
 
 - **Le modèle du papier génère des mouvements presque figés** : à sa guidance 15, ils bougent 6 fois moins que les vrais (0,17), et 25 fois moins à guidance 1. THMR ne le montre pas.
-- **La correction aide aussi ce modèle** : à guidance 15, mouvement 3 fois plus ample (0,51), FID 0,31 → 0,25, m2m R@10 +7,9 points ; m2m R@1 +2,0 et m2t R@1 +1,1, proches de l'incertitude (≈ 1 point).
+- **La correction aide aussi ce modèle** : à guidance 15, 3 fois plus de mouvement d'une frame à l'autre (0,51), FID 0,31 → 0,25, m2m R@10 +7,9 points ; m2m R@1 +2,0 et m2t R@1 +1,1, proches de l'incertitude (≈ 1 point).
 - **Guidance 15 pour les deux bruits** : 10, 15 et 20 sont à égalité avec le bruit corrigé, et 15 est le réglage du papier. Sur le test, seul le bruit change donc.
 - **Limite** : cette val (all − train) est notre reconstruction, les auteurs n'en ont pas publié. THMR y retrouve bien mieux les vrais mouvements (61,7) que sur `test_seen` (24,9) : lui et HandMDM ont probablement vu ces clips à l'entraînement (leur config pointe vers un autre dossier d'annotations). Suffisant pour choisir une guidance, pas pour annoncer un score. Nos modèles (c1, c3, juge) n'ont pas vu ces clips.
+
+**Test** (guidance 15, 5 seeds 1234–1238, moyenne ± écart-type, jobs 1177451 et 1177453 ; la ligne « HandMDM » reprend les mouvements du Table 2) :
+
+| Split | Bruit | m2m R@1 | m2m R@3 | m2m R@10 | m2t R@1 | m2t R@3 | m2t R@10 | FID | `speed` |
+|---|---|---|---|---|---|---|---|---|---|
+| seen (722) | HandMDM | 22,27 ± 1,11 | 35,07 ± 0,47 | 52,30 ± 0,75 | 52,66 ± 0,53 | 70,61 ± 0,90 | 83,74 ± 0,69 | 0,16 | 0,21 |
+| seen (722) | corrigé | 21,02 ± 0,59 | 35,73 ± 0,82 | 54,16 ± 1,00 | **55,10 ± 0,27** | **73,74 ± 0,55** | **85,73 ± 0,37** | **0,14** | **0,56** |
+| unseen (87) | HandMDM | 20,92 ± 3,59 | 40,23 ± 1,26 | 60,00 ± 2,85 | 28,97 ± 3,80 | 55,17 ± 1,92 | 74,02 ± 1,17 | 0,40 | 0,15 |
+| unseen (87) | corrigé | 22,53 ± 1,17 | 40,69 ± 2,37 | 58,39 ± 0,86 | 28,97 ± 1,13 | 56,32 ± 1,63 | 76,78 ± 2,66 | 0,40 | **0,48** |
+
+- **Ce qui change nettement : le mouvement d'une frame à l'autre**, environ 3 fois plus grand (0,21 → 0,56 et 0,15 → 0,48), encore deux fois trop faible. `speed` est notre mesure, pas celle du papier. Elle compterait aussi un tremblement comme du mouvement : à exclure avec `acceleration` (ajoutée depuis, à relancer).
+- **Sur seen, léger gain** en m2t (+2,4 points de R@1) et en FID (0,16 → 0,14). **Pas de gain sur les métriques du Table 2** (m2m R@1 et R@3) : écarts de l'ordre de la variation entre seeds. Sur unseen, aucune différence mesurable (87 clips).
+- **Lecture** : ces métriques voient peu qu'un mouvement est figé. C'est l'intérêt de donner aussi une mesure de mouvement.
+- **m2t des générés au-dessus des vrais** (seen : 55,1 contre 24,9), avec THMR et sur le test nettoyé : ce n'est donc propre ni à notre juge, ni à notre val. Interprétation probable : le modèle génère le geste typique du texte, plus facile à reconnaître qu'un vrai signe pris dans une phrase. Un m2t au-dessus des vrais mouvements ne veut pas dire « meilleur que la réalité ».
 
 **Résultat (c2) sur la val HandX, bruit d'origine de HandMDM** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
 
@@ -486,6 +503,7 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | hasard | 0,01 | | 0,10 | 0,01 | 0,10 | | | |
 
 - Scores plus bas que sur la val, en partie parce que le test a 4,7 fois plus de textes à départager : on compare les modèles entre eux sur le même test, jamais val contre test. Le FID, lui, ne bouge presque pas (0,16 → 0,17).
+- **Pas de tremblement** : accélération généré / réel de 0,82 (poignets) et 0,40 (doigts), sous les rapports de vitesse (1,4 et 0,6).
 - **La correction du bruit est confirmée sur le test** : +2,2 points de R@1 et +4,2 de R@10 en m2t, FID 0,17 → 0,13, pour un écart entre seeds d'environ 0,2 point. Chiffre retenu pour c2 : la ligne « corrigé ».
 
 **GIFs de c2 sur la val, avant / après** (12 clips au hasard, les mêmes ; `logs/gifs_c2`, `logs/gifs_c2_std`, regardés aux frames 1 et 31, et 60 pour les deux premiers) :
@@ -590,7 +608,6 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 
 ## 10. Points ouverts
 
-- **Fuite de données BOBSL3DT, à vérifier** : `python -m data.check_bobsl_overlap` (partition CPU) compte les clips de val, `test_seen` et `test_unseen` qui recouvrent un clip du train. Deux keyids peuvent désigner le même extrait vidéo, donc comparer les keyids ne suffit pas.
 - Fréquence d'échantillonnage de HandX, et méthode exacte de son repère canonique.
 - Convention de signe des rotations dans `motion_feats_to_smpl.py`, et `flat_hand_mean` SMPL-X par rapport à MANO.
 - Longueur des textes HandX fusionnés par rapport à la limite CLIP de 77 tokens.

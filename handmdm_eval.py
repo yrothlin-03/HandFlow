@@ -19,7 +19,8 @@
 #     generated motions are not cached (disk space).
 #   - --noise, --guidance and --seed accept several values, evaluated one after the other.
 #   - Printed and saved: "speed", how much the generated motions move compared with the real ones,
-#     which THMR's scores do not show (motion_speed).
+#     which THMR's scores do not show, and "acceleration", the same on the changes of speed: well
+#     above "speed", the motions tremble (motion_change).
 #   - Not ported: smoothness / jerk scores (need the SMPL-X body model, not part of R@k/FID)
 #     and the SMPL-X renderings. They will come with the visualization step.
 
@@ -90,10 +91,10 @@ def val_subset(dataset, size, seed, max_seconds=3.0):
     return sorted(rng.choice(keyids, size=min(size, len(keyids)), replace=False).tolist())
 
 
-def motion_speed(generated, real):
+def motion_change(generated, real, order=1):
     """Mean frame-to-frame change of each feature, generated / real; median over the features.
-    1 = moves as much as the real motions, near 0 = frozen."""
-    gen, gt = (np.concatenate([np.abs(np.diff(np.asarray(x), axis=0)) for x in motions]).mean(0)
+    order 1 = speed (1 = moves as much as the real motions, near 0 = frozen), order 2 = acceleration."""
+    gen, gt = (np.concatenate([np.abs(np.diff(np.asarray(x), n=order, axis=0)) for x in motions if len(x) > order]).mean(0)
                for motions in (generated, real))
     return round(float(np.median(gen[gt > 0] / gt[gt > 0])), 3)
 
@@ -165,7 +166,8 @@ def compute_features(diffusion, thmr, text_model, dataset, guidance, batch_size,
         "gt_latents": torch.cat(gt_latents),
         "gen_latents": torch.cat(gen_latents),
         "text_latents": torch.cat(text_latents),
-        "speed": motion_speed(generated_motions, [elt["x"] for elt in all_data]),
+        "speed": motion_change(generated_motions, [elt["x"] for elt in all_data]),
+        "acceleration": motion_change(generated_motions, [elt["x"] for elt in all_data], order=2),
     }
 
 
@@ -240,14 +242,14 @@ def main():
                                           inference_path=None if is_val else out_dir / f"inference_{seed}.pickle",
                                           fixed_length=args.fixed_length)
                 metrics = compute_metrics(result)
-                metrics["speed"] = result["speed"]
+                metrics["speed"], metrics["acceleration"] = result["speed"], result["acceleration"]
                 row = table_row(metrics)
                 save_metric(out_dir / f"metrics_thmr_epoch{thmr_epoch}_seed{seed}.yaml", metrics, metric_str=row)
                 if not runs:
                     print(f"GT motions -> texts: {[metrics[f'gt_m2t/{r}'] for r in RANKS]} | "
                           f"GT halves FID: {metrics['gt_FID_halves']}")
-                    print("noise guidance seed | m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID | speed (1 = real)")
-                print(f"{noise:>8} {guidance:>5} {seed} | {row} | {metrics['speed']:.2f}", flush=True)
+                    print("noise guidance seed | m2m R@1,2,3,5,10 & m2t R@1,2,3,5,10 & FID | speed acceleration (1 = real)")
+                print(f"{noise:>8} {guidance:>5} {seed} | {row} | {metrics['speed']:.2f} {metrics['acceleration']:.2f}", flush=True)
                 runs.setdefault((noise, guidance), []).append(metrics)
 
     if len(seeds) > 1:
