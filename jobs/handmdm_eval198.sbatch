@@ -7,6 +7,7 @@
 #   sbatch jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c2 --dataset handx --split test --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance G
 #   3. two checkpoints compared on val, to choose the number of epochs (BOBSL3DT annotations need 48G):
 #   sbatch --mem=48G jobs/handmdm_eval198.sbatch --run-dir checkpoints/handmdm198d/c1 --ckpt epoch=074 epoch=149 --dataset bobsl3dt --split val --judge-dir checkpoints/tmr198d/bobsl --noise std --guidance 2.5 5 10 15
+#   4. the official HandMDM on HandX, which it never saw (zero-shot): --run-dir checkpoints/handmdm/mdm_bobsl3dt_phonology_hms, then as 1 and 2
 #   (--noise std: correct size of the sampling noise, see the header of handmdm_eval198.py)
 # One hour is enough, and a short job is easier to schedule.
 # On a P100 (slower, short queue): sbatch -p P100 --time=04:00:00 ..., after jobs/setup_torch_p100.sh

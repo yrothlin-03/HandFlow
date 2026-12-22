@@ -89,7 +89,8 @@ def to_198(converter, motions, batch_size=64):
 
 
 def pick_examples(texts, ranks, n, how):
-    order = np.random.default_rng(0).permutation(len(texts))  # fixed: ties are not in dataset order
+    # fixed orders; another one for random, else it shows the "best" again (half the clips are ranked 1)
+    order = np.random.default_rng(1 if how == "random" else 0).permutation(len(texts))
     if how != "random":
         order = order[np.argsort(ranks[order] if how == "best" else -ranks[order], kind="stable")]
     chosen = {}

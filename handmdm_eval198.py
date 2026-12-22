@@ -1,4 +1,5 @@
-# Evaluate our 198D HandMDM models (c1-c4, handmdm_train.py) with our 198D judges (tmr_train.py).
+# Evaluate HandMDM models with our 198D judges (tmr_train.py): ours (c1-c4, handmdm_train.py), or the
+#   official one (274D) on HandX, which it never saw (zero-shot, docs/axis1.md §7, b).
 # Source: https://github.com/leorebensabath/HandMDM/blob/main/eval.py (compute_features), already
 #   ported for the official 274D model in handmdm_eval.py, which stays untouched (Table 2).
 #
@@ -29,12 +30,21 @@
 #     real ones (data/motion_stats.py, on a fixed subset), which the judge does not measure.
 #   - --ckpt accepts several checkpoints of the run, evaluated one after the other on the same samples,
 #     with the same seeds (to choose the number of epochs).
+#   - Models trained on BOBSL3DT only (official, c1) know texts of one token: on HandX they get the
+#     merged text as one token, cut by CLIP at 77 tokens (docs/axis1.md §4).
+#   - Official model: it generates 274D motions at 25 fps, as in handmdm_eval.py, with the number of
+#     frames that covers the real clip (HandX, 60 frames at 30 fps: 51), converted to 198D at 30 fps
+#     (data/bobsl_to_handx.py, on CPU) and cut to the real length. The judge, the real motions and the
+#     metrics are then exactly those of c2.
+#   - ranks_seed<S>.npz: rank of the right text for every sample, generated and real motion, to
+#     analyse the failures by type of text.
 #   - Generated motions are not cached (HandX test: 460 MB per run); --save-motions keeps a fixed
 #     random subset for the visualizations (handmdm_visualize198.py), with the real motions and
 #     the rank the judge gives to the right text (1 = first), to pick successes and failures.
 #
 #   python handmdm_eval198.py --run-dir checkpoints/handmdm198d/c2 --dataset handx --split val \
 #       --judge-dir checkpoints/tmr198d/handx --judge-ckpt epoch=74 --guidance 1 2.5 5 10 15
+#   Zero-shot: the same with --run-dir checkpoints/handmdm/mdm_bobsl3dt_phonology_hms
 
 import argparse
 import json
@@ -44,6 +54,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from data.bobsl_to_handx import DST_FPS, SRC_FPS, BobslToHandX
+from data.bobsl3dt_loader import NFEATS as OFFICIAL_NFEATS
 from data.bobsl3dt_loader import DEFAULT_ROOT, collate_tensor_with_padding, collate_text_motion, length_to_mask
 from data.convert_bobsl3dt import DEFAULT_OUT
 from data.generation_dataset import DEFAULT_HANDX_CLIP, Bobsl198DGen, HandX198DGen
@@ -78,29 +90,33 @@ def parse_args():
     return parser.parse_args()
 
 
+def is_official(run_cfg):
+    return run_cfg["diffusion"]["denoiser"]["nfeats"] == OFFICIAL_NFEATS
+
+
 def check_setup(args, run_cfg, judge_cfg):
-    """Refuse the comparisons that would give wrong scores; return the number of text tokens."""
-    trained_on = run_cfg["data"]["datasets"]
+    """Refuse the comparisons that would give wrong scores; return the number of text tokens, and
+    whether the HandX text must be merged into one token."""
+    trained_on = ["bobsl3dt"] if is_official(run_cfg) else run_cfg["data"]["datasets"]
     judge_datasets = judge_cfg["data"]["datasets"]
     if args.dataset not in judge_datasets:
         raise SystemExit(f"Judge trained on {judge_datasets}: it cannot evaluate {args.dataset} (docs/axis1.md §6.3)")
-    if TEXT_TOKENS[args.dataset] > max(TEXT_TOKENS[d] for d in trained_on):
-        raise SystemExit(f"Generator trained on {trained_on}, with one text token: the 3 HandX tokens are unknown "
-                         "to it. It needs the merged HandX text as one token (step 7), not written yet.")
-    if args.split == "val":  # the held-out val samples depend on these values
+    if args.split == "val" and not is_official(run_cfg):  # the held-out val samples depend on these values
         for key in ("seed", "val_size", "handx_val_size"):
             ours, judge = run_cfg["train"][key], judge_cfg["train"][key]
             if ours != judge:
                 raise SystemExit(f"{key} differs between generator ({ours}) and judge ({judge}): different val sets")
+    if TEXT_TOKENS[args.dataset] > max(TEXT_TOKENS[d] for d in trained_on):
+        return 1, True  # the 3 HandX tokens are unknown to a model trained on BOBSL3DT only
     # At least the smallest number of tokens seen in training (3 for a model trained on HandX only)
-    return max(TEXT_TOKENS[args.dataset], min(TEXT_TOKENS[d] for d in trained_on))
+    return max(TEXT_TOKENS[args.dataset], min(TEXT_TOKENS[d] for d in trained_on)), False
 
 
-def make_datasets(args, train_cfg, judge_stats):
+def make_datasets(args, train_cfg, judge_stats, merged=False):
     """The same samples for the generator (raw motion, CLIP tokens) and for the judge."""
     if args.dataset == "handx":
         common = {"root": args.handx_dir, "val_size": train_cfg["handx_val_size"], "seed": train_cfg["seed"]}
-        gen_data = HandX198DGen(args.split, clip_dir=args.handx_clip_dir, **common)
+        gen_data = HandX198DGen(args.split, clip_dir=args.handx_clip_dir, merged=merged, **common)
         judge_data = HandX198D(args.split, stats=judge_stats, **common)
     else:
         keyids = None
@@ -123,20 +139,38 @@ def pad_tokens(x, length, n_tokens):
     return {"x": x, "length": length, "mask": mask}
 
 
+def source_length(n):
+    """Frames at 25 fps that cover n frames at 30 fps (the inverse of resample_hand)."""
+    return -(-(n - 1) * SRC_FPS // DST_FPS) + 1
+
+
+def to_198(converter, motions, lengths, batch_size=32):
+    """Official 274D motions (25 fps) -> 198D (30 fps), cut to the given lengths."""
+    out = []
+    for idx in chunks(len(motions), batch_size):
+        out += [torch.from_numpy(o["x"]) for o in converter.convert_batch([motions[i].numpy() for i in idx])]
+    assert all(len(x) >= n for x, n in zip(out, lengths))
+    return [x[:n] for x, n in zip(out, lengths)]
+
+
 @torch.inference_mode()
-def generate(diffusion, gen_data, guidance, n_tokens, batch_size):
-    """One motion per sample, with the length of the real one (compute_features of eval.py)."""
+def generate(diffusion, gen_data, guidance, n_tokens, batch_size, converter=None):
+    """One 198D motion per sample, with the length of the real one (compute_features of eval.py).
+    converter: for the official model only."""
     device, motions = diffusion.device, []
     for idx in chunks(len(gen_data), batch_size):
         batch = collate_text_motion([gen_data[int(i)] for i in idx], device=device)
         lengths = batch["length"].to(device)
+        if converter is not None:
+            lengths = torch.tensor([source_length(n) for n in lengths.tolist()], device=device)
         tx_emb = pad_tokens(batch["tx"]["x"], batch["tx"]["length"], n_tokens)
         uncond = batch["tx_uncond"]["x"].to(device).expand(len(idx), -1, -1)
         ones = torch.ones(len(idx), dtype=torch.long, device=device)
         tx_emb_uncond = pad_tokens(uncond, ones, tx_emb["x"].shape[1])
         infos = {"all_lengths": lengths, "all_texts": batch["text"], "guidance_weight": guidance}
         xstarts = diffusion(tx_emb, tx_emb_uncond, infos, progress_bar=None).cpu()
-        motions += [x[:n] for x, n in zip(xstarts, lengths.tolist())]
+        generated = [x[:n] for x, n in zip(xstarts, lengths.tolist())]
+        motions += generated if converter is None else to_198(converter, generated, batch["length"].tolist())
     return motions
 
 
@@ -194,18 +228,21 @@ def main():
 
     # Judge, its text model and its statistics
     judge, judge_cfg, judge_epoch = load_thmr(args.judge_dir, args.judge_ckpt, device=device)
-    n_tokens = check_setup(args, run_cfg, judge_cfg)
+    n_tokens, merged = check_setup(args, run_cfg, judge_cfg)
+    converter = BobslToHandX() if is_official(run_cfg) else None
     text_model = TextToEmb(judge_cfg["data"]["text_to_token_emb"]["modelname"], device=device)
     judge_stats = dict(np.load(args.judge_dir / "motion_stats.npz"))
     mean, std = torch.as_tensor(judge_stats["mean"]), torch.as_tensor(judge_stats["std"])
 
-    gen_data, judge_data = make_datasets(args, run_cfg["train"], judge_stats)
+    train_cfg = judge_cfg["train"] if is_official(run_cfg) else run_cfg["train"]  # only for the val samples
+    gen_data, judge_data = make_datasets(args, train_cfg, judge_stats, merged)
     samples = [judge_data[i] for i in range(len(judge_data))]
     texts, keyids = [s["text"] for s in samples], [s["keyid"] for s in samples]
     assert keyids == [str(k) for k in (gen_data.keys if args.dataset == "handx" else gen_data.keyids)]
     unique_texts = np.unique(texts)
     print(f"generator {args.run_dir} {' '.join(args.ckpt)} | judge {args.judge_dir} epoch {judge_epoch} | "
-          f"{args.dataset} {args.split}: {len(samples)} motions, {len(unique_texts)} texts, {n_tokens} text token(s)", flush=True)
+          f"{args.dataset} {args.split}: {len(samples)} motions, {len(unique_texts)} texts, {n_tokens} text token(s)"
+          + (", merged HandX text" if merged else "") + (", 274D converted to 198D" if converter else ""), flush=True)
 
     # References, encoded once
     result = {
@@ -215,6 +252,7 @@ def main():
         "text_latents": encode_texts(judge, text_model, unique_texts, args.batch_size, device),
     }
     del samples
+    real_ranks = text_ranks({**result, "gen_latents": result["gt_latents"]})
     stats_idx = subset(len(texts), N_STATS)
     real_stats = all_stats([gen_data[int(i)]["x"] for i in stats_idx])
 
@@ -233,12 +271,13 @@ def main():
             for seed in args.seeds:
                 t0 = time.time()
                 set_seed(seed)
-                motions = generate(diffusion, gen_data, guidance, n_tokens, args.batch_size)
+                motions = generate(diffusion, gen_data, guidance, n_tokens, args.batch_size, converter)
                 minutes = (time.time() - t0) / 60
                 result["gen_latents"] = encode_motions(judge, [(x - mean) / (std + EPS) for x in motions], args.batch_size, device)
+                ranks = text_ranks(result)
+                np.savez(out_dir / f"ranks_seed{seed}.npz", keyids=np.array(keyids), generated=ranks, real=real_ranks)
                 if args.save_motions:
-                    save_motions(out_dir / f"motions_seed{seed}.npz", args.save_motions, gen_data, motions, texts, keyids,
-                                 text_ranks(result))
+                    save_motions(out_dir / f"motions_seed{seed}.npz", args.save_motions, gen_data, motions, texts, keyids, ranks)
                 metrics = compute_metrics(result)
                 gen_stats = all_stats([motions[i] for i in stats_idx])
                 for name in real_stats:

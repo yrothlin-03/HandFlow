@@ -18,6 +18,8 @@
 #   - HandX text = 3 CLIP tokens, the left / right / interaction fields of one paraphrase
 #     (docs/axis1.md §4: the merged text exceeds CLIP's 77 tokens in 90% of the cases);
 #     BOBSL3DT keeps one token (its sentence), and "" is one token for both;
+#   - merged=True: HandX text = one CLIP token, the merged text of the same paraphrase (cut by CLIP at
+#     77 tokens). Only for the models that never saw 3 tokens: official HandMDM, c1 (handmdm_eval198.py);
 #   - a "dataset" field, for single-source batches and per-dataset logs;
 #   - text_stats(): mean / std of the CLIP tokens seen in training, computed from the data
 #     (HandMDM computes them once with prepare/text_stats.py and stores them in files).
@@ -100,9 +102,10 @@ class Bobsl198DGen(_Generation, Bobsl198D):
 class HandX198DGen(_Generation, HandX198D):
     FIELDS = ("left_texts", "right_texts", "interaction_texts")
 
-    def __init__(self, split, clip_dir=DEFAULT_HANDX_CLIP, drop_cond=0.05, **kwargs):
+    def __init__(self, split, clip_dir=DEFAULT_HANDX_CLIP, drop_cond=0.05, merged=False, **kwargs):
         super().__init__(split, **kwargs)
         self.drop_cond = drop_cond
+        self.merged = merged
         self.text_encoder = text_embeddings(clip_dir)
 
     def _read(self, key):
@@ -113,7 +116,8 @@ class HandX198DGen(_Generation, HandX198D):
         key = str(self.keys[index])
         record = self._read(key)
         j = np.random.randint(len(record["texts"])) if self.is_training else 0
-        return self._sample(np.asarray(record["x"])[: record["length"]], [record[f][j] for f in self.FIELDS], key)
+        texts = [record["texts"][j]] if self.merged else [record[f][j] for f in self.FIELDS]
+        return self._sample(np.asarray(record["x"])[: record["length"]], texts, key)
 
     def text_stats(self, n_clips=4096, seed=1234):
         """Over the 3 fields of every paraphrase of n_clips random clips (~60k tokens)."""

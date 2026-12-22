@@ -373,7 +373,10 @@ Même protocole que `eval.py` (§6.4) : un mouvement par exemple de test, à par
 - **Bruit du sampler** : `--noise variance` (HandMDM, défaut) ou `std` (taille correcte, voir §7, c2). Résultats rangés à part (`..._std`).
 - **Mesures de mouvement** (`data/motion_stats.py`) affichées à côté des scores : vitesses et écartement de départ, généré / réel. Le juge ne les voit pas.
 - **Plusieurs checkpoints** (`--ckpt epoch=074 epoch=149`) en un seul job, sur les mêmes clips et les mêmes seeds.
-- **Refusés** : un juge sur un dataset qu'il n'a pas vu (§6.3) ; c1 sur HandX, car il n'a jamais vu 3 tokens (il lui faudra le texte fusionné, étape 7).
+- **Refusé** : un juge sur un dataset qu'il n'a pas vu (§6.3).
+- **Modèles entraînés sur BOBSL3DT seul (officiel, c1) sur HandX** : ils ne connaissent qu'un token de texte, donc ils reçoivent le texte fusionné en un token, coupé par CLIP à 77 tokens (§4).
+- **HandMDM officiel** (274D, 25 fps) : il génère 51 frames à 25 fps pour couvrir les 60 frames à 30 fps d'un clip HandX, puis `BobslToHandX` (§3) convertit en 198D et on coupe à la longueur réelle. Juge, vrais mouvements et métriques : exactement ceux de c2.
+- **Rang du bon texte pour tous les clips** (généré et réel) dans `ranks_seed<S>.npz`, pour l'analyse des échecs par type de texte.
 - 200 mouvements générés et réels sont gardés par run pour les visualisations, avec le rang que le juge donne au bon texte (1 = premier).
 
 **Regarder les mouvements** (`handmdm_visualize198.py`, partition CPU) : GIFs réel | généré côte à côte (`Mano3DPlot` de Yanic) avec le texte complet, sur des exemples au hasard, les mieux ou les moins bien classés par le juge (`--pick`). Affiche aussi, sur les 200 mouvements, la vitesse et l'accélération des poignets et des doigts, réel contre généré : vitesse trop basse = mains figées, accélération trop haute = tremblements ; et la distance entre les poignets à la première frame.
@@ -444,7 +447,7 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | corrigé | 20 | 29,0 | 43,6 | 62,3 | 36,3 | 62,7 | 0,26 | 0,57 |
 | vrais mouvements | | | | | 61,7 | 93,0 | 0,03 | 1 |
 
-- **Le modèle du papier génère des mouvements presque figés** : à sa guidance 15, ils bougent 6 fois moins que les vrais (0,17), et 25 fois moins à guidance 1. THMR ne le montre pas.
+- **Le modèle du papier génère des mouvements trop lents** : `speed` 0,17 à sa guidance 15, et 0,04 à guidance 1, où ils sont presque figés. THMR ne le montre pas. En vitesses physiques sur le test, à guidance 15 : poignets 2 fois trop lents, doigts 4 fois (tableau plus bas).
 - **La correction aide aussi ce modèle** : à guidance 15, 3 fois plus de mouvement d'une frame à l'autre (0,51), FID 0,31 → 0,25, m2m R@10 +7,9 points ; m2m R@1 +2,0 et m2t R@1 +1,1, proches de l'incertitude (≈ 1 point).
 - **Guidance 15 pour les deux bruits** : 10, 15 et 20 sont à égalité avec le bruit corrigé, et 15 est le réglage du papier. Sur le test, seul le bruit change donc.
 - **Limite** : cette val (all − train) est notre reconstruction, les auteurs n'en ont pas publié. THMR y retrouve bien mieux les vrais mouvements (61,7) que sur `test_seen` (24,9) : lui et HandMDM ont probablement vu ces clips à l'entraînement (leur config pointe vers un autre dossier d'annotations). Suffisant pour choisir une guidance, pas pour annoncer un score. Nos modèles (c1, c3, juge) n'ont pas vu ces clips.
@@ -458,10 +461,24 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | unseen (87) | HandMDM | 20,92 ± 3,59 | 40,23 ± 1,26 | 60,00 ± 2,85 | 28,97 ± 3,80 | 55,17 ± 1,92 | 74,02 ± 1,17 | 0,40 | 0,15 |
 | unseen (87) | corrigé | 22,53 ± 1,17 | 40,69 ± 2,37 | 58,39 ± 0,86 | 28,97 ± 1,13 | 56,32 ± 1,63 | 76,78 ± 2,66 | 0,40 | **0,48** |
 
-- **Ce qui change nettement : le mouvement d'une frame à l'autre**, environ 3 fois plus grand (0,21 → 0,56 et 0,15 → 0,48), encore deux fois trop faible. `speed` est notre mesure, pas celle du papier. Elle compterait aussi un tremblement comme du mouvement : à exclure avec les accélérations affichées par `handmdm_visualize.py` (à lancer).
+- **Ce qui change nettement : le mouvement d'une frame à l'autre**, environ 3 fois plus grand (0,21 → 0,56 et 0,15 → 0,48), encore deux fois trop faible. `speed` est notre mesure, pas celle du papier. Elle compterait aussi un tremblement comme du mouvement : exclu par les mesures ci-dessous.
 - **Sur seen, léger gain** en m2t (+2,4 points de R@1) et en FID (0,16 → 0,14). **Pas de gain sur les métriques du Table 2** (m2m R@1 et R@3) : écarts de l'ordre de la variation entre seeds. Sur unseen, aucune différence mesurable (87 clips).
-- **Lecture** : ces métriques voient peu qu'un mouvement est figé. C'est l'intérêt de donner aussi une mesure de mouvement.
+- **Lecture** : ces métriques voient peu qu'un mouvement est trop lent. C'est l'intérêt de donner aussi une mesure de mouvement.
 - **m2t des générés au-dessus des vrais** (seen : 55,1 contre 24,9), avec THMR et sur le test nettoyé : ce n'est donc propre ni à notre juge, ni à notre val. Interprétation probable : le modèle génère le geste typique du texte, plus facile à reconnaître qu'un vrai signe pris dans une phrase. Un m2t au-dessus des vrais mouvements ne veut pas dire « meilleur que la réalité ».
+
+**Mesures physiques et GIFs du HandMDM officiel** (22/12, `test_seen`, 722 clips, seed 1234, guidance 15, `handmdm_visualize.py` ; GIFs dans `logs/gifs_officiel`) :
+
+| Généré / réel | Vitesse poignets | Accél. poignets | Vitesse doigts | Accél. doigts | Mains trop écartées au départ (réel : 5 %) |
+|---|---|---|---|---|---|
+| bruit corrigé | 0,84 | 0,93 | 0,54 | 0,51 | 7 % |
+| bruit d'origine (papier) | 0,45 | 0,33 | 0,23 | 0,16 | 6 % |
+
+- **Pas de tremblement avec le bruit corrigé** : aucune accélération ne dépasse le réel. Poignets presque à la bonne vitesse, **doigts deux fois trop lents**, comme c2 (0,58) et c1 (0,43–0,48) : ce défaut ne vient donc pas de notre format 198D.
+- **Effet de la correction** : poignets de 20 à 38 cm/s (réel : 45), doigts de 43 à 99 deg/s (réel : 184), soit environ 2 fois plus vite. Le modèle du papier est trop lent, pas figé : sur les GIFs, ses mains se déplacent nettement (16769, 26223, 30080).
+- **Pour le rapport, citer ces vitesses physiques plutôt que `speed`** (médiane sur 274 valeurs, surtout des doigts), qui donne un gain de 3 fois et décrit mal les poignets.
+- **Réussites** (regardées aux frames de début, milieu et fin) : 16769 (les mains s'écartent, paumes vers le haut), 26223 (mains fermées qui s'ouvrent en s'écartant), 29811 (index sorti du poing). Les deux bruits donnent des poses très proches ; le corrigé bouge un peu plus.
+- **Échecs**, presque toujours les mêmes avec les deux bruits : mauvaise forme de main ou mauvaise distance (18778 : « poings proches », main gauche ouverte et mains éloignées) ; contact avec le visage ignoré (40767 : la main ne monte pas au nez) ; mains qui se traversent et ne bougent pas (37443). La correction ne règle pas ces erreurs de sens.
+- **Limite du juge** : sur 34349 et 38910, le vrai mouvement est lui aussi très mal classé (rangs 178 et 312).
 
 **Résultat (c2) sur la val HandX, bruit d'origine de HandMDM** — 21/12, 2 048 clips, c2 époque 299, juge HandX époque 74, seed 1234 :
 
@@ -531,6 +548,10 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 - **Autre défaut, avec les deux bruits** : mains qui se traversent (`00046245`, `00046077`). Rien dans la perte ne l'interdit, et le juge ne le mesure pas.
 - **Texte ambigu** : « far apart » décrit souvent des mains à 10–20 cm. Le texte ne fixe donc pas l'écart, et la guidance pourrait l'exagérer (hypothèse).
 
+**(b) HandMDM officiel sur HandX, sans réentraînement** (zero-shot ; code prêt, à lancer) : il n'a appris que la langue des signes, on lui donne les textes de HandX. Même protocole que c2 : juge HandX époque 74, bruit corrigé, guidance choisie sur la val (1 / 2,5 / 5 / 10 / 15), puis un passage sur le test (3 seeds). À comparer à c2 (référence entraînée sur HandX) et au hasard.
+- **Ce qui le pénalise en plus du domaine**, à signaler dans le rapport : son texte est coupé à 77 tokens (90,6 % des textes HandX, l'interaction est presque toujours perdue), et les clips durent 2 s contre 0,5 s en médiane à l'entraînement.
+- **c1 sur HandX**, même texte coupé mais entraîné directement en 198D, aidera à séparer l'effet de la conversion de celui du domaine.
+
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
 - grandes translations ;
@@ -557,7 +578,7 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | 4 | Conversion SMPL-X 274D → 198D + visualisation | fichiers du modèle SMPL-X | ✅ écrite et vérifiée (13 mm, §3) ; GIFs à regarder |
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
 | 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; **juge BOBSL3DT entraîné** (`last`, `test_seen` R@1 19,5 / R@10 56,9 ; THMR 24,9 / 63,2) ; commun facultatif |
-| 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | à faire |
+| 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | en cours : évaluation écrite et testée en local (`handmdm_eval198.py`, §6.6), à lancer sur la val puis le test ; analyse des échecs à faire |
 | 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; **c1 et c3 en cours jusqu'à 300 époques** (§5.6) ; **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; à faire : tester c1 et c3 ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
@@ -595,10 +616,10 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `models/thmr/metrics.py` | `TMR/src/model/metrics.py` | Copie + modif. | fonctions utiles seulement (dont `all_contrastive_metrics` pour la validation), code de débogage retiré |
 | `models/thmr/losses.py` | `TMR/src/model/losses.py` | Copie | `__repr__` corrigé (attribut inexistant) |
 | `handmdm_train.py` | `train.py` + `configs/` ; `training_step`, `validation_step`, `configure_optimizers` de `src/model/gaussian.py` | Copie + modif. | boucle PyTorch simple ; 198D, BOBSL3DT et / ou HandX ; batches d'un seul dataset ; stats calculées au départ ; val par dataset à bruit fixe ; `--bobsl-train-size` (c4) |
-| `data/generation_dataset.py` | `TextMotionDataset.load_keyid` (`src/data/text_motion.py`), `prepare/text_stats.py` | Copie + modif. | 198D via les datasets de l'évaluateur ; HandX en 3 tokens CLIP ; stats texte calculées au départ |
+| `data/generation_dataset.py` | `TextMotionDataset.load_keyid` (`src/data/text_motion.py`), `prepare/text_stats.py` | Copie + modif. | 198D via les datasets de l'évaluateur ; HandX en 3 tokens CLIP, ou texte fusionné en un token (`merged`, modèles entraînés sur BOBSL3DT seul) ; stats texte calculées au départ |
 | `jobs/handmdm_train.sbatch` | — | Écrit | entraînement HandMDM 198D (3090, 48 Go, 36 h, reprise avec `--resume`) ; logs dans `logs/handmdm_train/` |
 | `handmdm_eval.py` | `eval.py` | Copie + modif. | sans Hydra ; ajoute `gt_m2t`, `gt_FID_halves`, `speed`, `--noise std` et la val ; sans scores de fluidité ni rendu |
-| `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs checkpoints, guidances et seeds ; refuse les comparaisons fausses ; métriques réutilisées telles quelles |
+| `handmdm_eval198.py` | `eval.py` (`compute_features`), via `handmdm_eval.py` | Copie + modif. | datasets et juges 198D ; stats du juge ; `""` complété à 3 tokens ; plusieurs checkpoints, guidances et seeds ; refuse les comparaisons fausses ; HandMDM officiel : sorties 274D converties en 198D ; rangs de tous les clips sauvés ; métriques réutilisées telles quelles |
 | `handmdm_visualize.py` | `animate_panels` : `Mano3DPlot.animate_feature_comparison` (`data/3d_mano_plot.py`, Yanic) | Écrit, sauf `animate_panels` : copie + modif. (nombre de panneaux libre au lieu de 2) | GIFs du HandMDM officiel : réel / papier / bruit corrigé ; réutilise `compute_features`, `text_ranks`, `print_stats` et la conversion 274D → 198D |
 | `handmdm_visualize198.py` | rendu : `Mano3DPlot` (`data/3d_mano_plot.py`, Yanic) | Écrit | GIFs réel / généré avec le texte ; affiche les mesures de `data/motion_stats.py` |
 | `jobs/setup_torch_p100.sh` | — | Écrit | installe PyTorch pour les P100, à côté de l'environnement habituel |
