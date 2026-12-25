@@ -142,9 +142,10 @@ La **même fonction** convertit la vérité terrain BOBSL3DT et les sorties du H
 - `flat_hand_mean=False` : erreur **6 mm** ; `True` : 33 mm. → HandX est relatif à la main moyenne (notre `3d_mano_plot.py` est correct). Les 6 mm restants viennent de ce que les paramètres MANO de HandX sont ajustés après coup sur les positions (papier, §5).
 - Inverser x et y : erreur de 38 cm. → paramètres MANO et positions sont dans le même repère.
 - Distance entre poignets : 0.25 → **mètres**.
-- Frame 0 de chaque clip : x moyen (0.73, 0, 0.12), y moyen (0.06, 0.68, −0.15), forte dispersion ; milieu des poignets ≈ 0 à 6 cm près. → HandX canonicalise la **séquence longue d'origine**, puis la découpe en clips de 60 frames : un clip n'est donc aligné qu'en moyenne.
+- Frame 0 de chaque clip : x moyen (0.73, 0, 0.12), y moyen (0.06, 0.68, −0.15), forte dispersion : les axes ne sont alignés qu'en moyenne.
+- **Origine : le poignet droit à la frame 0** (corrigé le 25/12). C'est la règle du code de HandX pour ARCTIC (`window - window[0, 1, 0]`, [split_skeleton.py](https://github.com/handx-project/HandX/blob/main/data/processing/ARCTIC/split_skeleton.py)), et nos mesures collent : milieu des poignets en moyenne à (−0.081, 0, −0.017), soit la moitié du vecteur moyen entre les poignets. J'avais d'abord lu cette mesure comme « milieu des poignets ≈ 0 », à tort.
 
-**Choix du repère pour BOBSL3DT :** les axes du corps du signeur plutôt que ceux des poignets. Ils sont stables (un repère défini par les poignets tourne dès qu'une main se lève) et correspondent en moyenne au repère HandX (z haut, x de gauche à droite, mains devant). L'origine au milieu des poignets à la frame 0 reproduit l'origine moyenne de HandX.
+**Choix du repère pour BOBSL3DT :** les axes du corps du signeur plutôt que ceux des poignets. Ils sont stables (un repère défini par les poignets tourne dès qu'une main se lève) et correspondent en moyenne au repère HandX (z haut, x de gauche à droite, mains devant). **Erreur connue** : l'origine est au milieu des poignets à la frame 0, alors que HandX la met sur le poignet droit (≈ 12 cm d'écart). Sans effet à l'intérieur de BOBSL3DT (c1, juge BOBSL3DT : même convention partout). Pour HandX, `move_origin(x, "right_wrist")` corrige après génération, sans réentraînement. c3 apprend avec les deux conventions : ses scores restent valables, mais c'est une limite à signaler.
 
 ## 4. Le texte
 
@@ -166,6 +167,10 @@ La **même fonction** convertit la vérité terrain BOBSL3DT et les sorties du H
 
   Avec le format fusionné, CLIP ne lit en général que la main gauche et le début de la main droite : **l'interaction est presque toujours perdue**. **Nouveau choix (2026-12-20) : pour HandX, 3 champs → 3 tokens CLIP** (gauche, droite, interaction ; le denoiser accepte déjà une séquence de tokens texte avec masque). L'interaction n'est plus perdue ; il reste 10 à 20 % de champs coupés en fin de description. Embeddings déjà calculés (1 756 684 textes uniques, train + test). Repli possible : une phrase par token (plus aucune coupure). BOBSL3DT reste à 1 token. Pour le zero-shot (b), le modèle officiel n'accepte qu'un token : texte fusionné coupé à 77 tokens, limite à signaler.
 - **Observation :** les embeddings HandX normalisés avec les statistiques BOBSL ont un écart-type d'environ 1,7 au lieu de 1. Ils sont donc hors distribution pour le modèle officiel.
+- **Avis de Léore sur la limite de 77 tokens (mail, 25/12) :**
+  - entraînement : notre choix est valide. T5 (sans limite stricte à 77 tokens) serait une option si on réentraînait tout ; **non retenu**, car c1 et c2 sont finis et c3 est en cours ;
+  - test zero-shot avec textes coupés : solution correcte (faite, §7 (b)) ;
+  - **facultatif, intéressant** : faire reformuler les textes du test HandX par un LLM (Qwen) sous la limite, avec des textes BOBSL3DT en exemples de style. Prévu ainsi : Qwen tourne **sur le cluster** (accord BBC), le modèle reçoit le texte reformulé, **le juge garde le texte HandX complet**, pour rester comparable à la version coupée et à c2. À faire après la vérification de l'origine des clips (§7), pour ne relancer le test qu'une fois.
 - **Option suggérée par Léore (facultative) :** un LLM découpe les textes BOBSL3DT en 3 champs (gauche / droite / interaction), et on conditionne sur **3 tokens CLIP** au lieu d'un.
   Le denoiser accepte déjà une séquence de tokens texte avec un masque, donc **l'architecture ne change pas** : seule la préparation du texte change.
   L'expérience consiste à comparer 1 phrase et 3 champs, à données égales.
@@ -242,16 +247,16 @@ Port de `train.py` (Lightning + Hydra) en boucle PyTorch simple, même recette (
 - **c1** (job 1174303) : 9 223 batches par époque à 11,3 it/s (modèle 88 ms par pas, plus rapide que HandX), ≈ 14 min par époque, **≈ 69 h pour 300 époques**, donc 2 jobs de 36 h. **c3** : 9 869 batches, ≈ 15 min par époque, **≈ 75 h**, donc 3 jobs. Reprises enchaînées avec `sbatch --dependency=afterany:<job> … --resume` ; un job tué par la limite perd au plus l'époque en cours (`last.ckpt` à chaque époque).
 - **Disque** : un checkpoint (poids et état d'AdamW) pèse ≈ 0,3 Go, soit ≈ 4 Go par run (12 checkpoints d'époque et `last`).
 
-**Val de c1 à mi-parcours** (job 1174303, arrêté par la limite de 36 h à l'époque 156, normal ; suite : 1174687) :
+**Val de c1** (job 1174303, arrêté par la limite de 36 h à l'époque 156, normal ; suite 1174687, **terminé à l'époque 299** le 24/12) :
 
-| Époque | 24 | 49 | 74 | 99 | 124 | 149 |
-|---|---|---|---|---|---|---|
-| Perte train | 0,0560 | 0,0548 | 0,0541 | 0,0537 | 0,0534 | 0,0532 |
-| Perte val | 0,0651 | 0,0642 | 0,0650 | 0,0645 | 0,0644 | 0,0643 |
+| Époque | 24 | 49 | 74 | 99 | 124 | 149 | 199 | 299 |
+|---|---|---|---|---|---|---|---|---|
+| Perte train | 0,0560 | 0,0548 | 0,0541 | 0,0537 | 0,0534 | 0,0532 | 0,0530 | 0,0530 |
+| Perte val | 0,0651 | 0,0642 | 0,0650 | 0,0645 | 0,0644 | 0,0643 | 0,0645 | 0,0642 |
 
-La val ne bouge plus depuis l'époque 49 (écarts de ± 0,0004, sans tendance), sans surapprentissage. Cela ne prouve pas que les mouvements générés ne progressent plus : pour décider d'arrêter c1 et c3 vers 150 époques, on compare les époques 74 et 149 avec le juge, sur la val BOBSL3DT, `--noise std`, guidances 2,5 / 5 / 10 / 15. **Règle fixée avant de voir les scores** : si le meilleur m2t R@1 et R@10 ne progressent pas de plus d'environ 1 point et que le FID est stable, on arrête à 150 ; sinon on va à 300. Si on arrête, comparer c3 à c2 à l'époque 149 aussi.
+La val ne bouge plus depuis l'époque 49 (écarts de ± 0,0004, sans tendance), sans surapprentissage, jusqu'à la fin. Cela ne prouve pas que les mouvements générés ne progressent plus : pour décider d'arrêter c1 et c3 vers 150 époques, on compare les époques 74 et 149 avec le juge, sur la val BOBSL3DT, `--noise std`, guidances 2,5 / 5 / 10 / 15. **Règle fixée avant de voir les scores** : si le meilleur m2t R@1 et R@10 ne progressent pas de plus d'environ 1 point et que le FID est stable, on arrête à 150 ; sinon on va à 300. Si on arrête, comparer c3 à c2 à l'époque 149 aussi.
 
-**Résultat** (job 1177397, P100, 4 095 clips, juge BOBSL, bruit corrigé, seed 1234) :
+**Résultat** (époques 74 et 149 : job 1177397 ; époque 299 : job 1183597 ; P100, 4 095 clips, juge BOBSL, bruit corrigé, seed 1234) :
 
 | Époque | Guidance | m2m R@1 | m2m R@3 | m2m R@10 | m2t R@1 | m2t R@10 | FID | Vitesse poignets / doigts |
 |---|---|---|---|---|---|---|---|---|
@@ -263,9 +268,15 @@ La val ne bouge plus depuis l'époque 49 (écarts de ± 0,0004, sans tendance), 
 | 149 | 5 | 25,6 | 52,0 | 64,9 | 49,2 | 81,9 | 0,23 | 0,59 / 0,37 |
 | 149 | 10 | 26,7 | 48,1 | 63,5 | **53,1** | 83,3 | 0,24 | 0,70 / 0,43 |
 | 149 | 15 | 28,2 | 46,1 | 63,7 | 52,1 | **84,3** | 0,26 | 0,80 / 0,48 |
+| 299 | 5 | 30,9 | 48,7 | 61,0 | 58,6 | 80,3 | 0,24 | 0,58 / 0,42 |
+| **299** | **10 (retenue)** | **34,2** | **47,8** | **60,1** | **61,3** | **81,3** | **0,25** | **0,69 / 0,50** |
+| 299 | 15 | 33,9 | 47,4 | 59,8 | 60,0 | 81,6 | 0,26 | 0,80 / 0,58 |
 
 - **Règle appliquée : on continue c1 et c3 jusqu'à 300 époques.** Le meilleur m2t R@10 gagne 1,4 point (83,0 → 84,3), au-dessus du seuil d'environ 1 point, alors que l'arrêt demandait que R@1 **et** R@10 stagnent. Meilleur FID stable (0,22 → 0,23).
 - **Résultat serré et mitigé** : le meilleur m2t R@1 baisse (60,6 → 53,1), le m2m R@1 aussi (32,3 → 28,2), le m2m R@3 et R@10 montent d'environ 2 points. Un seul seed : +1,4 point dépasse à peine l'incertitude. Rien ne dit donc que 300 sera nettement meilleur que 150 ; on suit la règle fixée à l'avance, et c1, c2 et c3 seront comparés à la même époque que le papier (300).
+- **c1 noté à l'époque 299, guidance 10.** Règle fixée avant les scores : guidances 5 / 10 / 15 (2,5 n'est jamais la meilleure en m2t), meilleur m2t R@1 et, à moins d'environ 1 point, la vitesse la plus proche du réel. 10 devance 15 de 1,3 point ; choix serré (15 a un R@10 supérieur de 0,3 et des vitesses plus proches du réel).
+- **Pas de gain visible entre 74 et 299 époques** (meilleur m2t R@1 : 60,6 / 53,1 / 61,3 ; R@10 : 83,0 / 84,3 / 81,6 aux époques 74 / 149 / 299). D'un checkpoint à l'autre, le score varie donc de 8 points en R@1 et 3 en R@10, bien plus que d'un seed à l'autre. **Conséquence, fixée avant le test** : entre c1, c3 et l'officiel, un écart plus petit que cela ne sera pas présenté comme une vraie différence.
+- **Test** : `test_seen`, guidance 10, 3 seeds, P100, comme l'officiel (résultat §7). `test_unseen` (87 clips, ± 5 points) plus tard, pour tous les modèles à la fois.
 - **300 époques chez HandMDM est un plafond de configuration** (`max_epochs`), et leur code public s'entraîne sans validation : il ne montre pas que 300 soit nécessaire. Une époque de BOBSL3DT fait 9 223 pas, contre 646 pour HandX : c1 à 150 époques (1,4 M de pas) a déjà fait 7 fois plus de pas que c2 à 300 (0,19 M).
 
 ---
@@ -548,15 +559,71 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 - **Autre défaut, avec les deux bruits** : mains qui se traversent (`00046245`, `00046077`). Rien dans la perte ne l'interdit, et le juge ne le mesure pas.
 - **Texte ambigu** : « far apart » décrit souvent des mains à 10–20 cm. Le texte ne fixe donc pas l'écart, et la guidance pourrait l'exagérer (hypothèse).
 
-**(b) HandMDM officiel sur HandX, sans réentraînement** (zero-shot ; code prêt, à lancer) : il n'a appris que la langue des signes, on lui donne les textes de HandX. Même protocole que c2 : juge HandX époque 74, bruit corrigé, guidance choisie sur la val (1 / 2,5 / 5 / 10 / 15), puis un passage sur le test (3 seeds). À comparer à c2 (référence entraînée sur HandX) et au hasard.
+**(b) HandMDM officiel sur HandX, sans réentraînement** (zero-shot ; val, contrôle et test faits ; vérification de l'origine des clips à lancer) : il n'a appris que la langue des signes, on lui donne les textes de HandX. Même protocole que c2 : juge HandX époque 74, bruit corrigé, guidance choisie sur la val (1 / 2,5 / 5 / 10 / 15), puis un passage sur le test (3 seeds). À comparer à c2 (référence entraînée sur HandX) et au hasard.
 - **Ce qui le pénalise en plus du domaine**, à signaler dans le rapport : son texte est coupé à 77 tokens (90,6 % des textes HandX, l'interaction est presque toujours perdue), et les clips durent 2 s contre 0,5 s en médiane à l'entraînement.
 - **c1 sur HandX**, même texte coupé mais entraîné directement en 198D, aidera à séparer l'effet de la conversion de celui du domaine.
+
+Val HandX (22/12, 2 048 clips, P100, seed 1234 ; vitesses : généré / réel, sur 200 clips) :
+
+| Modèle, guidance | m2t R@1 | m2t R@10 | m2m R@1 | m2m R@10 | FID | Vitesse poignets / doigts | Départ trop écarté |
+|---|---|---|---|---|---|---|---|
+| officiel, 1 | 0,00 | 0,39 | 0,00 | 0,34 | 0,78 | 1,12 / 0,48 | 0 % |
+| officiel, 2,5 | 0,00 | 0,88 | 0,05 | 1,03 | 0,72 | 1,20 / 0,61 | 0 % |
+| **officiel, 5 (retenue)** | **0,10** | **0,98** | **0,10** | **1,17** | **0,66** | 1,46 / 0,81 | 0 % |
+| officiel, 10 | 0,00 | 0,88 | 0,10 | 0,73 | 0,59 | 1,89 / 1,13 | 2 % |
+| officiel, 15 | 0,05 | 0,98 | 0,05 | 0,93 | 0,56 | 2,18 / 1,33 | 4 % |
+| *c2 (entraîné sur HandX), 5* | *25,0* | *61,2* | *12,0* | *41,0* | *0,13* | *1,44 / 0,58* | *15 %* |
+| vrais mouvements | 67,5 | 94,4 | | | 0,026 | 1 / 1 | 5 % |
+| hasard | 0,05 | 0,49 | 0,05 | 0,49 | | | |
+
+- **Pratiquement au hasard** : à guidance 5, 20 clips sur 2 048 ont le bon texte dans les 10 premiers (10 attendus par hasard, 1 253 pour c2). C'est un peu plus que le hasard (p ≈ 0,003), mais sans intérêt pratique. Les mains bougent et partent à la bonne distance : elles ne sont ni figées ni absurdes, elles ne suivent pas le texte.
+- **Guidance 5** : aucune ne se détache ; 5 et 15 ont le meilleur m2t R@10, et 5 exagère moins les vitesses.
+- **Contrôle réussi (22/12)** : un bug de conversion donnerait aussi le hasard, donc on a passé le même modèle dans le même script et la même conversion sur `test_seen` de BOBSL3DT, qu'il connaît (juge BOBSL3DT, bruit corrigé, guidance 15, 3 seeds). Critère fixé avant : m2t R@10 > 40. Résultat : **84,2**.
+
+  | Officiel sur `test_seen` (722 clips) | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@10 | FID | Vitesse poignets / doigts |
+  |---|---|---|---|---|---|---|---|
+  | converti en 198D, notre juge | 48,38 ± 0,46 | 70,27 ± 0,47 | 84,21 ± 1,19 | 20,55 ± 1,11 | 53,42 ± 0,73 | 0,17 | 0,88 / 0,54 |
+  | 274D, THMR (a bis) | 55,10 ± 0,27 | 73,74 ± 0,55 | 85,73 ± 0,37 | 21,02 ± 0,59 | 54,16 ± 1,00 | 0,14 | 0,84 / 0,54 |
+  | vrais mouvements, notre juge | 19,5 | 34,5 | 56,9 | | | 0,10 (deux moitiés) | 1 / 1 |
+
+  La génération et la chaîne sont bonnes, et notre juge 198D classe presque comme THMR. Cette ligne sert aussi de référence pour c1 et c3 sur BOBSL3DT.
+- **Test HandX (23/12, 9 648 clips, guidance 5, 3 seeds, P100)** : au hasard, comme sur la val.
+
+  | Modèle | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@10 | FID | Vitesse poignets / doigts |
+  |---|---|---|---|---|---|---|---|
+  | officiel (zero-shot) | 0,01 ± 0,01 | 0,04 ± 0,02 | **0,16 ± 0,03** | 0,02 ± 0,00 | 0,18 ± 0,01 | 0,65 | 1,6 / 0,8 |
+  | *c2 (entraîné sur HandX, 3090)* | *12,52* | *22,78* | ***37,64*** | *5,19* | *20,82* | *0,13* | *1,4 / 0,6* |
+  | vrais mouvements | 47,5 | 67,1 | 83,0 | | | 0,006 (deux moitiés) | 1 / 1 |
+  | hasard | 0,01 | | 0,10 | | | | |
+
+- **Ce que le contrôle ne voit pas : l'origine des clips.** Nos sorties ont l'origine au milieu des poignets, HandX l'a sur le poignet droit (§3) : le juge HandX n'a jamais vu notre placement. Sur BOBSL3DT, réel et généré ont la même convention, donc le contrôle ne peut pas le détecter. **Tant que ce n'est pas mesuré, écrire « au hasard selon notre juge »**, pas « ne suit pas du tout le texte ».
+- **Vérification** (`handmdm_check_placement.py`, CPU, rien n'est régénéré) : les 200 clips val déjà enregistrés, réels et générés, notés avec les deux origines. **Critère fixé avant** : si les générés replacés comme HandX dépassent 5 % en m2t R@10 (10 clips sur 200, hasard ≈ 1), le placement explique une partie de l'échec ; sinon, non. Les réels mis à notre origine disent combien le juge perd à cause du seul placement. Dans les deux cas, le prochain passage sur le test utilisera l'origine de HandX.
+- **GIFs (12 clips val, les mêmes que c2)** : mains souvent dressées et levées, comme en langue des signes. Le début du texte (main gauche, la partie que CLIP lit) semble parfois suivi : pince pouce-index gauche demandée et visible sur `00046245` (rang 153 / 2 048) et en partie sur `00046077` (rang 613). Non suivi ailleurs : main gauche « immobile » qui bouge (`00052032`), mains « éloignées » qui se touchent (`00045736`). Trop peu de clips pour conclure.
+- **Autres causes possibles, non séparées** : texte coupé, durée (2 s), juge HandX peu à l'aise avec un style signé.
 
 **Analyse des échecs en (b) :** on regarde les résultats selon le type de texte. Hypothèses à tester :
 - interactions entre les deux mains ;
 - grandes translations ;
 - séquences longues ;
 - vocabulaire non signé.
+
+**(c1) HandMDM entraîné en 198D sur BOBSL3DT, test `test_seen`** (24/12, 722 clips, juge BOBSL3DT, bruit corrigé, 3 seeds, P100 ; guidance choisie pour chacun) :
+
+| Modèle | m2t R@1 | m2t R@3 | m2t R@10 | m2m R@1 | m2m R@3 | m2m R@10 | FID | Vitesse poignets / doigts | Départ trop écarté |
+|---|---|---|---|---|---|---|---|---|---|
+| **c1**, époque 299, guidance 10 | 48,66 ± 0,68 | 70,96 ± 0,47 | 85,55 ± 0,23 | 23,36 ± 0,54 | 36,15 ± 1,18 | 53,32 ± 0,85 | 0,16 | 0,99 / 0,49 | 10 % |
+| officiel converti, guidance 15 | 48,38 ± 0,46 | 70,27 ± 0,47 | 84,21 ± 1,19 | 20,55 ± 1,11 | 34,53 ± 0,91 | 53,42 ± 0,73 | 0,17 | 0,88 / 0,54 | 11 % |
+| vrais mouvements | 19,5 | 34,5 | 56,9 | | | | 0,10 (deux moitiés) | 1 / 1 | 5 % |
+
+- **c1 fait jeu égal avec l'officiel** : + 0,3 point en m2t R@1 et + 1,3 en R@10, bien en dessous des seuils fixés avant (8 et 3 points, §5.6). Se limiter aux deux mains en 198D ne coûte rien de mesurable, et notre entraînement est validé : c1 est une bonne référence pour c3.
+- **Limite** : le juge ne voit que les mains. Il ne dit rien de ce que l'officiel fait en plus (bras, buste).
+- **Doigts toujours deux fois trop lents**, comme l'officiel et c2.
+- **GIFs de c1** (5 réussites et 5 échecs selon le juge, parmi 200 clips ; `gifs_seed1234/`) :
+  - vraies réussites : `28021` (index et majeur tendus, mains immobiles : très proche du réel), `23863` (poings symétriques, un doigt tendu) ;
+  - **bonne pose, mais presque sans mouvement**, pourtant au rang 1 : `24277` (la main doit se fermer), `38551` (elle doit avancer et tourner). Le juge récompense surtout la forme de la main, il voit mal un mouvement manquant ;
+  - vrais échecs : `16501` (bonne forme, mais mains croisées), `37443` (mouvement alterné absent, raté aussi par l'officiel), `38714` (texte long, deux mains, elles se traversent), `36275` (« touche le menton » : le visage n'existe pas en 198D) ;
+  - échec discutable : `20536` (rang 86), la main droite est bien au poignet gauche, comme demandé.
+  - Pour le rapport : `28021` et `23863` (réussites), `38551` (limite du juge), `16501` et `37443` (échecs).
 
 **Lecture de (c3) :**
 - s'il est meilleur sur les deux tests, les données sont complémentaires ;
@@ -578,8 +645,8 @@ Val BOBSL3DT, 2 048 clips, THMR, seed 1234 (job 1177400, P100) :
 | 4 | Conversion SMPL-X 274D → 198D + visualisation | fichiers du modèle SMPL-X | ✅ écrite et vérifiée (13 mm, §3) ; GIFs à regarder |
 | 5 | Embeddings CLIP des textes HandX (et de `""`) | LMDB HandX | ✅ calculés (`datasets/handx_clip/`) ; HandX en 3 tokens (§4) |
 | 6 | Évaluateur commun 198D (port de TMR, entraîné sur BOBSL3DT + HandX) | 2, 4, 5 | en cours : BOBSL3DT converti (§3) ; entraînement TMR porté, test de vitesse fait (§6.5) ; test HandX au hasard expliqué et corrigé (filtre MPNet, §6.5) ; **juge HandX entraîné** (`epoch=74`, test R@1 45,7 / R@10 81,8 avec `last`) ; **juge BOBSL3DT entraîné** (`last`, `test_seen` R@1 19,5 / R@10 56,9 ; THMR 24,9 / 63,2) ; commun facultatif |
-| 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | en cours : évaluation écrite et testée en local (`handmdm_eval198.py`, §6.6), à lancer sur la val puis le test ; analyse des échecs à faire |
-| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; **c1 et c3 en cours jusqu'à 300 époques** (§5.6) ; **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; à faire : tester c1 et c3 ; c4 inutile tant que c1 et c3 tiennent dans le temps |
+| 7 | Zero-shot sur HandX (b) + analyse des échecs | 1, 4, 6 | en cours : évaluation écrite (`handmdm_eval198.py`, §6.6) et contrôlée sur BOBSL3DT ; **HandX au niveau du hasard** (test : m2t R@10 0,16 contre 37,6 pour c2) ; GIFs regardés ; à faire : mesurer l'effet de l'origine des clips sur le juge (script prêt), puis reformulation des textes par Qwen (facultatif, §4), puis analyse des échecs |
+| 8 | Trainer HandMDM + entraînements (c1–c4) | 2, 4, 5 | en cours : trainer écrit et testé (`handmdm_train.py`, §5.6) ; **c2 terminé** (300 ép., ≈ 6 h, pas de surapprentissage) ; **c1 terminé et testé** (`test_seen` : m2t R@1 48,7 / R@10 85,6, à égalité avec l'officiel converti, 48,4 / 84,2) ; **c3 en cours jusqu'à 300 époques** (§5.6) ; **bruit corrigé validé sur la val** (`--noise std`, guidance 5, §7)  ; **c2 testé** (m2t R@1 12,5, FID 0,13) ; GIFs de c1 regardés (§7) ; à faire : tester c3 ; c4 inutile tant que c1 et c3 tiennent dans le temps |
 | 9 | Option : textes BOBSL3DT découpés en 3 champs | 8 | si le temps le permet |
 
 Priorité donnée par Léore : faire **proprement les axes 1 et 2** avant l'axe 3.
@@ -626,11 +693,13 @@ Le détail de chaque adaptation est dans l'en-tête du fichier.
 | `data/check_bobsl_overlap.py` | — | Écrit | fuite de données : clips de val / test BOBSL3DT déjà présents dans le train (même extrait, chevauchement) |
 | `data/motion_stats.py` | — | Écrit | vitesses, accélérations et position de départ des mains en 198D |
 | `jobs/handmdm_visualize.sbatch` | — | Écrit | GIFs du HandMDM officiel, partition CPU |
+| `handmdm_check_placement.py`, `jobs/handmdm_check_placement.sbatch` | juge, textes et rangs : `handmdm_eval198.py` | Écrit | effet de l'origine des clips sur le juge HandX (CPU) |
 | `jobs/handmdm_visualize198.sbatch` | — | Écrit | le même sur la partition CPU ; logs dans `logs/handmdm_eval/` |
 | `jobs/handmdm_eval198.sbatch` | — | Écrit | évaluation 198D (3090, 32 Go, 1 h) ; logs dans `logs/handmdm_eval/` |
 | `data/check_bobsl3dt.py` | — | Écrit | vérifie qu'un split est complet : ids annotés, frames lues = attendues, fichiers présents |
 | `data/check_handx_conventions.py` | — | Écrit | mesure les conventions des fichiers HandX bruts (main au repos, repère, unité) |
 | `data/bobsl_to_handx.py` | `prepare/motion_feats_to_smpl.py` (décodage 274D) ; paquet `smplx` (cinématique) ; `data/mano.py` (6D, 198D) | Copie (décodage) + écrit | rotations globales des poignets, décalage de repère SMPL-X → MANO, repère canonique, translation MANO, 25 → 30 fps |
+| `move_origin` dans `data/bobsl_to_handx.py` | règle de [HandX, `split_skeleton.py`](https://github.com/handx-project/HandX/blob/main/data/processing/ARCTIC/split_skeleton.py) | Écrit d'après la règle | translate tout le clip pour mettre l'origine sur le poignet droit ; en 198D au lieu des positions des joints ; retour possible à notre origine |
 | `data/check_bobsl_to_handx.py` | — | Écrit | vérifie la conversion sur de vrais clips et sauve des GIFs |
 | `data/handx_clip_embeddings.py` | `src/data/text.py` (`save_text_embeddings`) | Copie + modif. | textes lus dans notre LMDB HandX ; texte fusionné + 3 champs ; ordre trié ; statistiques de longueur en tokens |
 | `jobs/handx_clip.sbatch` | — | Écrit | job SLURM de l'étape 5 (3090, 64 Go) ; logs dans `logs/handx_clip/` |

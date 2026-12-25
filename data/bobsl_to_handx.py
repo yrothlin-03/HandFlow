@@ -16,7 +16,8 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation, Slerp
 
-from .mano import matrix_to_rotation_6d, rotation_6d_to_matrix
+from .mano import MANO_HAND_DIM, matrix_to_rotation_6d, rotation_6d_to_matrix
+from .motion_stats import MANO_ROOT
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SMPLX = PROJECT_ROOT / "datasets" / "smplx" / "SMPLX_NEUTRAL.npz"
@@ -160,7 +161,8 @@ class BobslToHandX:
         for T in lengths:
             clip = slice(start, start + T)
             start += T
-            # canonical frame: body axes, origin between the wrists at the clip's frame 0
+            # canonical frame: body axes, origin between the wrists at the clip's frame 0. HandX puts
+            # it on the right wrist: move_origin() before giving a converted motion to a HandX judge
             origin = (joints[clip][0, WRIST["left"]] + joints[clip][0, WRIST["right"]]) / 2
             hands, checks = {}, {}
             for side in ("left", "right"):
@@ -200,3 +202,17 @@ def features_99(global_orient, hand_pose, transl):
     rotations = np.concatenate([global_orient[:, None], hand_pose], axis=1)
     six_d = matrix_to_rotation_6d(torch.as_tensor(rotations, dtype=torch.float32)).numpy()
     return np.concatenate([transl, six_d.reshape(len(transl), 96)], axis=-1)
+
+
+def move_origin(x, origin):
+    """Translate a whole [T, 198] motion (the gesture is unchanged) so that, at frame 0, the origin is
+      - "right_wrist": the right wrist, as in HandX's clips (`window - window[0, 1, 0]`,
+        https://github.com/handx-project/HandX/blob/main/data/processing/ARCTIC/split_skeleton.py)
+      - "midpoint": the middle of the wrists, as in our conversion above."""
+    x = np.array(x, dtype=np.float32)
+    left, right = slice(0, 3), slice(MANO_HAND_DIM, MANO_HAND_DIM + 3)
+    wrists = {"left": x[0, left] + MANO_ROOT["left"], "right": x[0, right] + MANO_ROOT["right"]}
+    point = {"right_wrist": wrists["right"], "midpoint": (wrists["left"] + wrists["right"]) / 2}[origin]
+    x[:, left] -= point
+    x[:, right] -= point
+    return x
